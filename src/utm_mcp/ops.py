@@ -1,0 +1,229 @@
+"""MCP tools for operating a guest: jobs, readiness, processes, event logs, log tails, closing windows.
+
+Jobs, processes and closing need the in-guest helper (Windows, vm_helper_install); vm_ready,
+vm_events and vm_tail need only the guest agent. Plain async functions; server.py registers them.
+"""
+
+import asyncio
+import base64
+import re
+import time
+import urllib.parse
+
+from . import guest, utm
+from .desktop import _call, _compact
+
+_now = time.monotonic
+MAX_TAIL_BYTES = 256 * 1024
+_LEVELS = {"critical": 1, "error": 2, "warning": 3, "info": 4}
+_NAME = re.compile(r"[\w .\-/]+")
+# PowerShell ends a single-quoted string at any of these, not only at the ASCII quote
+_QUOTES = "'‘’‚‛"
+
+
+def _ps_str(s: str) -> str:
+    """`s` as a PowerShell single-quoted literal: every quote character doubled, nothing else is special."""
+    if "\x00" in s:
+        raise utm.UtmError("a value contains a NUL character")
+    return "'" + "".join(c * 2 if c in _QUOTES else c for c in s) + "'"
+
+
+def _name(what: str, value: str) -> str:
+    if not _NAME.fullmatch(value):
+        raise utm.UtmError(f"{what} may only contain letters, digits, spaces and _ . - /")
+    return value
+
+
+def _int(what: str, value: int, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise utm.UtmError(f"{what} must be an integer from {low} to {high}")
+    return value
+
+
+async def _ps(vm: str, script: str, timeout: float = 60) -> str:
+    """Runs a PowerShell script as SYSTEM through the guest agent; -EncodedCommand keeps every value out of the command line."""
+    enc = base64.b64encode(("[Console]::OutputEncoding = [Text.Encoding]::UTF8\n" + script).encode("utf-16-le")).decode()
+    argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc]
+    r = await asyncio.to_thread(utm.execute, vm, argv, timeout)
+    if r.exit_code != 0:
+        raise utm.UtmError(f"guest powershell failed (exit {r.exit_code}): {(r.stderr or r.stdout).strip()[:500]}")
+    return r.stdout.strip()
+
+
+async def vm_job_start(vm: str, argv: list[str], as_: str = "user", cwd: str | None = None, show: bool = False) -> dict:
+    """Starts a long-running program in the guest that outlives this call (a build, an installer, a
+    server) and returns {id, pid}. Output (stdout and stderr, interleaved) is kept in a log you read
+    with vm_job_log. Use jobs, not vm_exec with a long timeout, for anything that takes more than
+    a minute. argv[0] is the executable, no shell: ["cmd.exe", "/c", "..."] for shell syntax. as_:
+    user (default), admin or system, as for vm_run_user. Windows guests, needs the helper."""
+    body = {"argv": argv, "as": as_, "show": show, "cwd": cwd}
+    return await _call(vm, "POST", "/job/start", {k: v for k, v in body.items() if v is not None})
+
+
+async def vm_job_log(vm: str, id: str, offset: int = 0, wait: int = 0, max_bytes: int = 65536) -> dict:
+    """Reads a job's output from byte `offset`: {id, pid, running, exit_code (once it ended), size,
+    offset, next_offset, text, truncated}. To follow a job, pass next_offset back as offset each
+    time; with wait=N seconds the call returns as soon as there is new text or the job ends, else
+    after N seconds (polls every second). Use it for builds and installs instead of long vm_exec
+    timeouts. truncated: the log hit its 64 MB cap and stops growing."""
+    path = "/job?" + urllib.parse.urlencode({"id": id, "offset": offset, "max_bytes": max_bytes})
+    deadline = _now() + wait
+    while True:
+        r = await _call(vm, "GET", path)
+        if r["text"] or not r["running"] or _now() >= deadline:
+            return r
+        await asyncio.sleep(1)
+
+
+async def vm_job_stop(vm: str, id: str) -> dict:
+    """Kills a job and its child processes. Returns {ok, id, running, exit_code}; a killed job's exit_code is -1."""
+    return await _call(vm, "POST", "/job/stop", {"id": id})
+
+
+async def vm_jobs(vm: str) -> str:
+    """Lists jobs, newest first, as compact JSON: id, pid, running, exit_code, size (log bytes), argv0.
+    Jobs and their logs are deleted after 7 days."""
+    return _compact(await _call(vm, "GET", "/jobs"))
+
+
+async def vm_ready(vm: str, timeout: int = 180, need_helper: bool = True) -> dict:
+    """Waits until the VM can be driven: the guest agent answers and, on Windows with need_helper,
+    the helper reports a logged-in user, an active session and the Default desktop (not locked, not
+    on the lock screen or a UAC prompt). Use it after vm_start, a reboot or a QMP change. Returns
+    {ready, agent, helper, user, session, desktop, waited_s}; on timeout ready is false and
+    `missing` says what never came up (no exception). Linux guests: only the agent counts."""
+    start, windows = _now(), None
+    out = {"ready": False, "agent": False, "helper": False, "user": None, "session": None, "desktop": None}
+    while True:
+        try:
+            out["agent"] = bool(await asyncio.to_thread(utm.ips, vm))
+        except utm.UtmError:
+            out["agent"] = False
+        if out["agent"] and need_helper:
+            if windows is None:
+                windows = await asyncio.to_thread(guest.is_windows, vm)
+            if windows:
+                try:
+                    info = await _call(vm, "GET", "/info", timeout=3)
+                    out.update(helper=True, user=info.get("user") or None, session=info.get("session"), desktop=info.get("desktop"))
+                except utm.UtmError:
+                    out["helper"] = False
+        needs = bool(windows) and need_helper
+        out["ready"] = out["agent"] and (not needs or (out["helper"] and bool(out["user"]) and out["session"] == "active" and out["desktop"] == "Default"))
+        if out["ready"] or _now() - start >= timeout:
+            break
+        await asyncio.sleep(3)
+    out["waited_s"] = round(_now() - start, 1)
+    if not out["ready"]:
+        out["missing"] = _missing(out, bool(windows) and need_helper)
+    return out
+
+
+def _missing(s: dict, needs_helper: bool) -> list[str]:
+    if not s["agent"]:
+        return ["guest agent"]
+    if not needs_helper:
+        return []
+    if not s["helper"]:
+        return ["helper"]
+    return [f"{k} (is {s[k]!r})" for k, ok in (("user", bool(s["user"])), ("session", s["session"] == "active"), ("desktop", s["desktop"] == "Default")) if not ok]
+
+
+async def vm_ps(vm: str, name: str | None = None, user: str | None = None, sample_ms: int = 0) -> str:
+    """Lists guest processes, biggest memory first, as compact JSON: pid, ppid, name, cmdline,
+    session, user, cpu_s (CPU seconds so far), memory_mb, started (unix seconds); unreadable fields
+    are left out. name / user: case-insensitive substrings. sample_ms (0-5000) measures twice
+    that far apart and adds cpu_percent (share of all CPUs). Windows guests, needs the helper."""
+    query = {k: v for k, v in (("name", name), ("user", user), ("sample_ms", sample_ms or None)) if v is not None}
+    return _compact(await _call(vm, "GET", "/ps" + ("?" + urllib.parse.urlencode(query) if query else ""), timeout=sample_ms / 1000 + 60))
+
+
+async def vm_kill(vm: str, pid: int, tree: bool = False) -> dict:
+    """Kills a guest process (tree=True: its children too, children first). 404 if it is gone; the
+    helper refuses pid 0 and 4, itself and its supervisor. Windows guests, needs the helper."""
+    return await _call(vm, "POST", "/ps/kill", {"pid": pid, "tree": tree})
+
+
+def _events_script(log: str, provider: str | None, level: str | None, since_minutes: int, contains: str | None, max: int) -> str:
+    _name("log", log)
+    if provider is not None:
+        _name("provider", provider)
+    if level is not None and level not in _LEVELS:
+        raise utm.UtmError(f"level must be one of {', '.join(_LEVELS)}")
+    minutes, count = _int("since_minutes", since_minutes, 1, 525_600), _int("max", max, 1, 1000)
+    lines = ["$ErrorActionPreference = 'Stop'", f"$f = @{{ LogName = {_ps_str(log)}; StartTime = (Get-Date).AddMinutes(-{minutes}) }}"]
+    if provider is not None:
+        lines.append(f"$f.ProviderName = {_ps_str(provider)}")
+    if level is not None:
+        lines.append(f"$f.Level = {_LEVELS[level]}")
+    # with a text filter the cap must apply after it, so read more events first
+    lines += [
+        f"$n = {5000 if contains else count}",
+        "try { $e = @(Get-WinEvent -FilterHashtable $f -MaxEvents $n) } catch { if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $e = @() } else { throw } }",
+    ]
+    if contains:
+        lines += [f"$c = {_ps_str(contains)}", "$e = @($e | Where-Object { $_.Message -and $_.Message.IndexOf($c, [StringComparison]::OrdinalIgnoreCase) -ge 0 })"]
+    lines += [
+        f"$r = @($e | Select-Object -First {count} | ForEach-Object {{ $m = [string]$_.Message; if ($m.Length -gt 500) {{ $m = $m.Substring(0, 500) }}",
+        "  [pscustomobject]@{ time = $_.TimeCreated.ToUniversalTime().ToString('o'); level = $_.LevelDisplayName; provider = $_.ProviderName; id = $_.Id; message = $m } })",
+        "if ($r.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $r -Compress }",
+    ]
+    return "\n".join(lines)
+
+
+async def vm_events(
+    vm: str,
+    log: str = "System",
+    provider: str | None = None,
+    level: str | None = None,
+    since_minutes: int = 60,
+    contains: str | None = None,
+    max: int = 50,
+) -> str:
+    """Reads a Windows event log (newest first) as compact JSON [{time (UTC), level, provider, id,
+    message (first 500 chars)}]; [] when nothing matches. log: System, Application, Security or a
+    channel such as Microsoft-Windows-Kernel-Power/Thermal-Operational. level: critical, error,
+    warning or info (that level only). provider filters by event source; contains is a
+    case-insensitive text match on the message. Runs through the guest agent, no helper needed."""
+    script = _events_script(log, provider, level, since_minutes, contains, max)
+    if not await asyncio.to_thread(guest.is_windows, vm):
+        raise utm.UtmError("vm_events reads Windows event logs; this guest is not Windows")
+    return await _ps(vm, script, 120)
+
+
+async def vm_tail(vm: str, path: str, lines: int = 100) -> str:
+    """The last `lines` lines of a guest text file (a job log, a service log, /var/log/syslog), at
+    most 256 KB. Windows reads it as UTF-8. Runs through the guest agent, no helper needed."""
+    n = _int("lines", lines, 1, 100_000)
+    if await asyncio.to_thread(guest.is_windows, vm):
+        out = await _ps(vm, f"Get-Content -LiteralPath {_ps_str(path)} -Tail {n} -Encoding UTF8", 60)
+    else:
+        r = await asyncio.to_thread(utm.execute, vm, ["tail", "-n", str(n), "--", path], 60)
+        if r.exit_code != 0:
+            raise utm.UtmError(f"tail failed (exit {r.exit_code}): {r.stderr.strip()[:300]}")
+        out = r.stdout
+    return out[-MAX_TAIL_BYTES:]
+
+
+async def vm_close(
+    vm: str,
+    hwnd: int | None = None,
+    pid: int | None = None,
+    process: str | None = None,
+    discard: bool = True,
+    timeout: int = 5,
+    kill: bool = True,
+) -> dict:
+    """Closes windows the polite way and handles their "save changes?" prompts, instead of
+    vm_window close plus finding and clicking the prompt yourself. Give exactly one of hwnd, pid or
+    process (e.g. "notepad.exe"). Sends WM_CLOSE, then for up to `timeout` seconds answers any save
+    prompt: discard=True clicks "Don't save" (found by AutomationId, so any language); discard=False
+    reports the prompt and leaves it open. After the timeout, kill=True ends the process of
+    windows still open. Returns {closed: [hwnd], dialogs: [{hwnd, title, clicked}], killed: [pid],
+    left: [hwnd]}. Note: killing an app skips its own cleanup, e.g. Notepad restores killed tabs.
+    Windows guests, needs the helper."""
+    body = {"hwnd": hwnd, "pid": pid, "process": process, "discard": discard, "timeout_ms": timeout * 1000, "kill": kill}
+    return await _call(vm, "POST", "/close", {k: v for k, v in body.items() if v is not None}, timeout + 30)
+
+
+TOOLS = [vm_job_start, vm_job_log, vm_job_stop, vm_jobs, vm_ready, vm_ps, vm_kill, vm_events, vm_tail, vm_close]

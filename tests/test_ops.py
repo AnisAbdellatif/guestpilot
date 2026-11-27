@@ -1,0 +1,303 @@
+import asyncio
+import base64
+
+import pytest
+
+from utm_mcp import guest, ops, utm
+
+
+def decode(argv):
+    assert argv[:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+    return base64.b64decode(argv[4]).decode("utf-16-le")
+
+
+@pytest.mark.parametrize(
+    "raw, literal",
+    [
+        ("plain", "'plain'"),
+        ("it's", "'it''s'"),
+        ("'; Remove-Item C:\\x; '", "'''; Remove-Item C:\\x; '''"),
+        ("$(calc) `n $env:PATH", "'$(calc) `n $env:PATH'"),
+        ("a\nb\r\nc", "'a\nb\r\nc'"),
+        ("curly ’ and ‘ ‚ ‛", "'curly ’’ and ‘‘ ‚‚ ‛‛'"),
+        ('say "hi"', "'say \"hi\"'"),
+    ],
+)
+def test_ps_str_only_escapes_quote_characters(raw, literal):
+    assert ops._ps_str(raw) == literal
+
+
+def test_ps_str_never_leaves_an_odd_run_of_quotes():
+    for raw in ["'", "''", "'''", "’", "a’‘b'c", "x" + "'" * 7]:
+        body = ops._ps_str(raw)[1:-1]
+        runs, run = [], 0
+        for c in body + "x":
+            if c in ops._QUOTES:
+                run += 1
+            else:
+                runs.append(run)
+                run = 0
+        assert all(n % 2 == 0 for n in runs), raw
+
+
+def test_ps_str_rejects_nul():
+    with pytest.raises(utm.UtmError):
+        ops._ps_str("a\x00b")
+
+
+@pytest.mark.parametrize("bad", ["System'; calc; '", "Sys\ntem", "", "a;b", "a$b", "a`b", "a|b", "a\"b", "System\n"])
+def test_log_and_provider_names_reject_everything_but_plain_names(bad):
+    with pytest.raises(utm.UtmError):
+        ops._events_script(bad, None, None, 60, None, 50)
+    with pytest.raises(utm.UtmError):
+        ops._events_script("System", bad, None, 60, None, 50)
+
+
+def test_log_and_provider_names_accept_real_channels():
+    s = ops._events_script("Microsoft-Windows-Kernel-Power/Thermal-Operational", "Microsoft-Windows-Kernel-Power", "error", 90, None, 5)
+    assert "LogName = 'Microsoft-Windows-Kernel-Power/Thermal-Operational'" in s
+    assert "$f.ProviderName = 'Microsoft-Windows-Kernel-Power'" in s
+    assert "$f.Level = 2" in s and "AddMinutes(-90)" in s and "$n = 5" in s
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"level": "fatal"},
+        {"since_minutes": 0},
+        {"since_minutes": "5; calc"},
+        {"since_minutes": True},
+        {"max": 0},
+        {"max": 1001},
+        {"max": 1.5},
+    ],
+)
+def test_events_validate_levels_and_integers(kwargs):
+    base = dict(log="System", provider=None, level=None, since_minutes=60, contains=None, max=50)
+    with pytest.raises(utm.UtmError):
+        ops._events_script(**{**base, **kwargs})
+
+
+def test_hostile_contains_stays_inside_one_literal():
+    evil = "'; Remove-Item C:\\x; '"
+    s = ops._events_script("System", None, None, 60, evil, 50)
+    assert "$c = '''; Remove-Item C:\\x; '''" in s
+    # the only place the text occurs is that literal
+    assert s.count("Remove-Item") == 1
+    assert "-like" not in s.split("$c =")[1]
+
+
+def test_level_names_map_to_event_levels():
+    for name, n in {"critical": 1, "error": 2, "warning": 3, "info": 4}.items():
+        assert f"$f.Level = {n}" in ops._events_script("System", None, name, 60, None, 50)
+
+
+@pytest.fixture
+def guest_vm(monkeypatch):
+    seen = {"argv": []}
+
+    def execute(vm, argv, timeout=60):
+        seen["argv"].append(argv)
+        return seen.get("result", utm.ExecResult(0, "[]\n", "", False))
+
+    monkeypatch.setattr(utm, "execute", execute)
+    monkeypatch.setattr(guest, "is_windows", lambda vm: seen.get("windows", True))
+    return seen
+
+
+def test_events_sends_the_script_encoded_and_no_events_is_an_empty_list(guest_vm):
+    out = asyncio.run(ops.vm_events("vm", contains="'; Remove-Item C:\\x; '"))
+    assert out == "[]"
+    argv = guest_vm["argv"][0]
+    assert len(argv) == 5
+    script = decode(argv)
+    assert "Remove-Item" in script and "'''; Remove-Item C:\\x; '''" in script
+    assert "Remove-Item" not in " ".join(argv[:4])
+
+
+def test_events_error_from_powershell_is_raised(guest_vm):
+    guest_vm["result"] = utm.ExecResult(1, "", "Get-WinEvent : boom", False)
+    with pytest.raises(utm.UtmError, match="boom"):
+        asyncio.run(ops.vm_events("vm"))
+
+
+def test_events_refuse_linux_guests(guest_vm):
+    guest_vm["windows"] = False
+    with pytest.raises(utm.UtmError, match="not Windows"):
+        asyncio.run(ops.vm_events("vm"))
+    assert guest_vm["argv"] == []
+
+
+def test_tail_windows_uses_a_literal_path_and_caps_output(guest_vm):
+    guest_vm["result"] = utm.ExecResult(0, "x" * 300_000, "", False)
+    out = asyncio.run(ops.vm_tail("vm", "C:\\it's\\$(calc).log", 7))
+    assert len(out) == ops.MAX_TAIL_BYTES
+    script = decode(guest_vm["argv"][0])
+    assert "Get-Content -LiteralPath 'C:\\it''s\\$(calc).log' -Tail 7" in script
+
+
+def test_tail_linux_passes_the_path_as_an_argument_not_through_a_shell(guest_vm):
+    guest_vm["windows"] = False
+    guest_vm["result"] = utm.ExecResult(0, "a\nb\n", "", False)
+    assert asyncio.run(ops.vm_tail("vm", "-n; rm -rf /", 2)) == "a\nb\n"
+    assert guest_vm["argv"] == [["tail", "-n", "2", "--", "-n; rm -rf /"]]
+
+
+def test_tail_rejects_bad_line_counts(guest_vm):
+    for n in (0, -3, 100_001, "5"):
+        with pytest.raises(utm.UtmError):
+            asyncio.run(ops.vm_tail("vm", "f", n))
+
+
+class Clock:
+    def __init__(self, monkeypatch):
+        self.t = 0.0
+        self.sleeps = []
+        monkeypatch.setattr(ops, "_now", lambda: self.t)
+
+        async def sleep(s):
+            self.sleeps.append(s)
+            self.t += s
+
+        monkeypatch.setattr(ops.asyncio, "sleep", sleep)
+
+
+def job(text="", running=True, nxt=0):
+    return {"id": "i", "running": running, "text": text, "next_offset": nxt, "offset": 0}
+
+
+def fake_calls(monkeypatch, replies):
+    paths = []
+
+    async def call(vm, method, path, body=None, timeout=60):
+        paths.append((method, path))
+        r = replies.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    monkeypatch.setattr(ops, "_call", call)
+    return paths
+
+
+def test_job_log_without_wait_returns_the_first_reply(monkeypatch):
+    clock = Clock(monkeypatch)
+    paths = fake_calls(monkeypatch, [job()])
+    r = asyncio.run(ops.vm_job_log("vm", "i", offset=5, max_bytes=100))
+    assert r["running"] and clock.sleeps == []
+    assert paths == [("GET", "/job?id=i&offset=5&max_bytes=100")]
+
+
+def test_job_log_waits_for_new_text(monkeypatch):
+    clock = Clock(monkeypatch)
+    paths = fake_calls(monkeypatch, [job(), job(), job("hello", nxt=5)])
+    r = asyncio.run(ops.vm_job_log("vm", "i", wait=10))
+    assert r["text"] == "hello" and clock.sleeps == [1, 1] and len(paths) == 3
+
+
+def test_job_log_returns_when_the_job_ends_without_output(monkeypatch):
+    clock = Clock(monkeypatch)
+    fake_calls(monkeypatch, [job(), job(running=False)])
+    r = asyncio.run(ops.vm_job_log("vm", "i", wait=30))
+    assert not r["running"] and clock.sleeps == [1]
+
+
+def test_job_log_gives_up_after_wait_seconds(monkeypatch):
+    clock = Clock(monkeypatch)
+    paths = fake_calls(monkeypatch, [job() for _ in range(20)])
+    r = asyncio.run(ops.vm_job_log("vm", "i", wait=3))
+    assert r["running"] and r["text"] == "" and clock.t == 3 and len(paths) == 4
+
+
+def test_job_log_ids_are_url_encoded(monkeypatch):
+    Clock(monkeypatch)
+    paths = fake_calls(monkeypatch, [job()])
+    asyncio.run(ops.vm_job_log("vm", "a&b=c d"))
+    assert paths[0][1] == "/job?id=a%26b%3Dc+d&offset=0&max_bytes=65536"
+
+
+def ready_world(monkeypatch, agent, windows=True, info=None):
+    """`agent` and `info` are lists consumed one poll at a time (the last entry repeats)."""
+    clock = Clock(monkeypatch)
+
+    def ips(vm):
+        v = agent[0] if len(agent) == 1 else agent.pop(0)
+        if isinstance(v, Exception):
+            raise v
+        return v
+
+    async def call(vm, method, path, body=None, timeout=60):
+        assert (method, path) == ("GET", "/info")
+        v = info[0] if len(info) == 1 else info.pop(0)
+        if isinstance(v, Exception):
+            raise v
+        return v
+
+    monkeypatch.setattr(utm, "ips", ips)
+    monkeypatch.setattr(guest, "is_windows", lambda vm: windows)
+    monkeypatch.setattr(ops, "_call", call)
+    return clock
+
+
+ACTIVE = {"user": "windows", "session": "active", "desktop": "Default"}
+
+
+def test_ready_waits_for_the_agent_then_the_unlocked_helper(monkeypatch):
+    err = utm.UtmError("no agent")
+    clock = ready_world(
+        monkeypatch,
+        agent=[err, [], ["10.0.0.2"]],
+        info=[guest.HelperError("not running"), {"user": "", "session": "locked", "desktop": "Winlogon"}, ACTIVE],
+    )
+    r = asyncio.run(ops.vm_ready("vm", timeout=60))
+    assert r == {"ready": True, "agent": True, "helper": True, "user": "windows", "session": "active", "desktop": "Default", "waited_s": 12.0}
+    assert clock.sleeps == [3, 3, 3, 3]
+
+
+def test_ready_times_out_with_what_is_missing_instead_of_raising(monkeypatch):
+    ready_world(monkeypatch, agent=[utm.UtmError("down")], info=[ACTIVE])
+    r = asyncio.run(ops.vm_ready("vm", timeout=7))
+    assert r["ready"] is False and r["agent"] is False and r["missing"] == ["guest agent"]
+    assert r["waited_s"] == 9.0
+
+
+def test_ready_reports_a_locked_session(monkeypatch):
+    ready_world(monkeypatch, agent=[["10.0.0.2"]], info=[{"user": "windows", "session": "locked", "desktop": "Winlogon"}])
+    r = asyncio.run(ops.vm_ready("vm", timeout=3))
+    assert not r["ready"] and r["helper"] is True
+    assert r["missing"] == ["session (is 'locked')", "desktop (is 'Winlogon')"]
+
+
+def test_ready_reports_a_missing_helper(monkeypatch):
+    ready_world(monkeypatch, agent=[["10.0.0.2"]], info=[guest.HelperError("helper not installed")])
+    r = asyncio.run(ops.vm_ready("vm", timeout=3))
+    assert not r["ready"] and r["agent"] and r["missing"] == ["helper"]
+
+
+def test_ready_on_linux_needs_only_the_agent(monkeypatch):
+    ready_world(monkeypatch, agent=[["10.0.0.2"]], info=[RuntimeError("must not be asked")], windows=False)
+    r = asyncio.run(ops.vm_ready("vm"))
+    assert r["ready"] and r["helper"] is False and "missing" not in r
+
+
+def test_ready_without_need_helper_skips_the_helper(monkeypatch):
+    ready_world(monkeypatch, agent=[["10.0.0.2"]], info=[RuntimeError("must not be asked")])
+    assert asyncio.run(ops.vm_ready("vm", need_helper=False))["ready"] is True
+
+
+def test_ps_builds_its_query_and_close_converts_seconds(monkeypatch):
+    calls = []
+
+    async def call(vm, method, path, body=None, timeout=60):
+        calls.append((method, path, body, timeout))
+        return []
+
+    monkeypatch.setattr(ops, "_call", call)
+    asyncio.run(ops.vm_ps("vm", name="utm helper", user="NT AUTHORITY\\SYSTEM", sample_ms=500))
+    asyncio.run(ops.vm_ps("vm"))
+    asyncio.run(ops.vm_close("vm", process="notepad.exe", timeout=7, discard=False))
+    asyncio.run(ops.vm_job_start("vm", ["a.exe"]))
+    assert calls[0][1] == "/ps?name=utm+helper&user=NT+AUTHORITY%5CSYSTEM&sample_ms=500"
+    assert calls[1][1] == "/ps"
+    assert calls[2][:3] == ("POST", "/close", {"process": "notepad.exe", "discard": False, "timeout_ms": 7000, "kill": True})
+    assert calls[3][2] == {"argv": ["a.exe"], "as": "user", "show": False}
