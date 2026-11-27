@@ -1,11 +1,14 @@
 #!/bin/sh
-# Cross-builds the Windows guest helper from macOS and copies it into the Python package.
+# Builds the guest helpers (Windows via cargo-xwin, Linux static musl) into src/utm_mcp/bin/.
+# Runs on macOS and Linux; brew's llvm/lld are used only when present.
 set -eu
 cd "$(dirname "$0")/../helper"
-for p in llvm lld; do
-  d="$(brew --prefix $p 2>/dev/null || true)/bin"
-  [ -d "$d" ] && PATH="$d:$PATH"
-done
+if command -v brew >/dev/null 2>&1; then
+  for p in llvm lld; do
+    d="$(brew --prefix $p 2>/dev/null || true)/bin"
+    [ -d "$d" ] && PATH="$d:$PATH"
+  done
+fi
 export PATH
 export CARGO_TARGET_DIR="$PWD/target"  # a global build.target-dir would hide the output
 mkdir -p ../src/utm_mcp/bin

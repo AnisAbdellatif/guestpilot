@@ -11,6 +11,8 @@ On Linux the same helper (static musl binary) runs as root from the systemd unit
 (0700 root) and the token is generated inside the guest, so it never appears on a command line.
 """
 
+import hashlib
+import importlib.metadata
 import json
 import secrets
 import time
@@ -28,6 +30,7 @@ TASK = "utm-mcp-helper"
 LINUX_DIR = "/var/lib/utm-mcp"
 UNIT = "utm-mcp-helper"
 BIN = Path(__file__).parent / "bin"
+RELEASES = "https://github.com/AnisAbdellatif/utm-mcp/releases/download"
 NOT_RUNNING = "helper not running: call vm_helper_install"
 
 # Runs as SYSTEM: the logged-in user's default layout from their registry hive.
@@ -92,6 +95,44 @@ RestartSec=2
 [Install]
 WantedBy=multi-user.target
 EOF
+"""
+
+# Runs as root: admit the host's address when ufw or firewalld is active, and remember it for uninstall.
+_LINUX_FIREWALL = """
+rule='rule family=ipv4 source address={host} port port={port} protocol=tcp accept'
+if command -v ufw >/dev/null && ufw status | grep -q '^Status: active'; then
+  ufw allow from {host} to any port {port} proto tcp >/dev/null && echo {host} > {dir}/host_ip && echo ok
+elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+  firewall-cmd --permanent --add-rich-rule="$rule" >/dev/null && firewall-cmd --add-rich-rule="$rule" >/dev/null && echo {host} > {dir}/host_ip && echo ok
+else echo ok; fi
+"""
+
+# Runs as root: drop the firewall rule made at install, the unit, the process and the folder.
+_LINUX_UNINSTALL = """
+host=$(cat {dir}/host_ip 2>/dev/null)
+if [ -n "$host" ]; then
+  rule="rule family=ipv4 source address=$host port port={port} protocol=tcp accept"
+  command -v ufw >/dev/null && ufw delete allow from "$host" to any port {port} proto tcp >/dev/null 2>&1
+  if command -v firewall-cmd >/dev/null; then
+    firewall-cmd --permanent --remove-rich-rule="$rule" >/dev/null 2>&1; firewall-cmd --remove-rich-rule="$rule" >/dev/null 2>&1
+  fi
+fi
+systemctl disable --now {unit} 2>/dev/null
+rm -f /etc/systemd/system/{unit}.service; systemctl daemon-reload
+pkill -x utm-helper; rm -rf {dir}; echo ok
+"""
+
+# Runs as SYSTEM: the reverse of _PREPARE + _START.
+_UNINSTALL = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Stop-ScheduledTask -TaskName '{task}'
+Unregister-ScheduledTask -TaskName '{task}' -Confirm:$false
+Get-CimInstance Win32_Process -Filter "name='utm-helper.exe'" | Where-Object {{ $_.CommandLine -like '*--supervise*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}
+Stop-Process -Name utm-helper -Force
+Get-NetFirewallRule -DisplayName utm-helper | Remove-NetFirewallRule
+Start-Sleep -Milliseconds 500
+Remove-Item -Recurse -Force '{dir}'
+if (Test-Path '{dir}') {{ 'dir still there' }} else {{ 'ok' }}
 """
 
 _cache: dict[str, tuple[float, str, str]] = {}  # VM -> (time, layout, how it was found)
@@ -193,18 +234,54 @@ def _sh(vm: str, script: str, what: str) -> None:
         raise utm.UtmError(f"{what} failed (exit {r.exit_code}): {(r.stderr or r.stdout).strip()[:200]!r}")
 
 
+def _download(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=120) as r:
+        return r.read()
+
+
+def binary(name: str) -> Path:
+    """bin/<name>, downloaded from this version's GitHub release (SHA256SUMS-verified) when absent."""
+    exe = BIN / name
+    if exe.is_file():
+        return exe
+    try:
+        base = f"{RELEASES}/v{importlib.metadata.version('utm-mcp')}"
+        sums = {l.split()[-1].lstrip("*"): l.split()[0] for l in _download(f"{base}/SHA256SUMS").decode().splitlines() if l.strip()}
+        data = _download(f"{base}/{name}")
+    except (OSError, ValueError, importlib.metadata.PackageNotFoundError) as e:
+        raise utm.UtmError(f"{name} is missing and the release download failed ({e}): run scripts/build_helper.sh") from None
+    if hashlib.sha256(data).hexdigest() != sums.get(name):
+        raise utm.UtmError(f"{name}: SHA256 does not match SHA256SUMS in the release; run scripts/build_helper.sh")
+    BIN.mkdir(parents=True, exist_ok=True)
+    part = exe.with_name(name + ".part")
+    part.write_bytes(data)
+    part.replace(exe)
+    return exe
+
+
+def uninstall_helper(vm: str) -> str:
+    _conn.pop(vm, None)
+    if is_windows(vm):
+        out = _ps(vm, _UNINSTALL.format(dir=DIR, task=TASK), 60)
+        if out != "ok":
+            raise utm.UtmError(f"uninstall failed: {out[:200]!r}")
+    else:
+        _sh(vm, _LINUX_UNINSTALL.format(dir=LINUX_DIR, unit=UNIT, port=PORT), "uninstall")
+    return "uninstalled: helper stopped, task/unit, firewall rule and files removed"
+
+
 def _install_linux(vm: str) -> str:
     machine = utm.execute(vm, ["uname", "-m"], 15).stdout.strip()
     arch = {"aarch64": "arm64", "x86_64": "x64"}.get(machine)
     if arch is None:
         raise utm.UtmError(f"unsupported guest architecture {machine!r}: aarch64 or x86_64 only")
-    exe = BIN / f"utm-helper-linux-{arch}"
-    if not exe.is_file():
-        raise utm.UtmError(f"{exe.name} is missing: run scripts/build_helper.sh")
+    exe = binary(f"utm-helper-linux-{arch}")
     _conn.pop(vm, None)
     _sh(vm, _LINUX_PREPARE.format(dir=LINUX_DIR, unit=UNIT), "preparing the guest")
     transfer.transfer(vm, exe, LINUX_DIR + "/utm-helper", upload=False)
     _sh(vm, _LINUX_START.format(dir=LINUX_DIR, unit=UNIT), "starting the helper")
+    host = transfer.host_ip_facing(transfer.guest_ipv4(vm))
+    _sh(vm, _LINUX_FIREWALL.format(dir=LINUX_DIR, host=host, port=PORT), "opening the firewall")
     return _await_helper(vm, "root")
 
 
@@ -213,9 +290,7 @@ def install_helper(vm: str) -> str:
         return _install_linux(vm)
     # the guest agent may be an emulated x64 process, so the environment says AMD64 on ARM64: ask the CPU
     arch = "arm64" if _ps(vm, "(Get-CimInstance Win32_Processor).Architecture", 15) == "12" else "x64"
-    exe = BIN / f"utm-helper-{arch}.exe"
-    if not exe.is_file():
-        raise utm.UtmError(f"{exe.name} is missing: run scripts/build_helper.sh")
+    exe = binary(f"utm-helper-{arch}.exe")
     _conn.pop(vm, None)
     out = _ps(vm, _PREPARE.format(dir=DIR, task=TASK, token=secrets.token_hex(32)), 60)
     if out != "ok":
@@ -264,8 +339,15 @@ def detect(vm: str) -> tuple[str | None, str]:
         except utm.UtmError:
             raw = _ps(vm, _REGISTRY_LAYOUT)
     else:
-        r = utm.execute(vm, ["/bin/sh", "-c", "localectl status 2>/dev/null; cat /etc/default/keyboard 2>/dev/null"], 15)
-        raw = r.stdout.strip()
+        try:
+            x = call(vm, "GET", "/info").get("xkb") or {}
+        except utm.UtmError:
+            x = {}
+        if x.get("layout"):  # the live X11 layout, as the helper reads it
+            raw = f"XKBLAYOUT={x['layout']}\nXKBVARIANT={x.get('variant') or ''}"
+        else:
+            r = utm.execute(vm, ["/bin/sh", "-c", "localectl status 2>/dev/null; cat /etc/default/keyboard 2>/dev/null"], 15)
+            raw = r.stdout.strip()
     return parse_native(raw), raw
 
 

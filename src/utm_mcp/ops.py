@@ -121,6 +121,28 @@ async def vm_ready(vm: str, timeout: int = 180, need_helper: bool = True) -> dic
     return out
 
 
+async def vm_reboot(vm: str, timeout: int = 300) -> dict:
+    """Reboots the guest as a clean shutdown followed by a fresh start from the host, then waits
+    like vm_ready. Use it instead of `reboot` / `shutdown /r` inside the guest: UTM's QEMU often
+    hangs on a guest-initiated warm reset (black screen, no agent; utmapp/UTM#3344). If the guest
+    hasn't powered off after 120 s it is forced off (unsaved work is lost)."""
+    windows = await asyncio.to_thread(guest.is_windows, vm)
+    argv = ["shutdown.exe", "/s", "/t", "0"] if windows else ["/bin/sh", "-c", "(sleep 1; systemctl poweroff) >/dev/null 2>&1 &"]
+    try:
+        await asyncio.to_thread(utm.execute, vm, argv, 15)
+    except utm.UtmError:
+        pass  # the guest can go down before the agent answers; the status loop below decides
+    start, forced = _now(), False
+    while (await asyncio.to_thread(utm.find, vm)).status != "stopped":
+        if not forced and _now() - start > 120:
+            await asyncio.to_thread(utm.stop, vm, "force")
+            forced = True
+        await asyncio.sleep(2)
+    guest._conn.pop(vm, None)
+    await asyncio.to_thread(utm.start, vm)
+    return {**await vm_ready(vm, timeout=timeout), "forced_off": forced}
+
+
 def _missing(s: dict, needs_helper: bool, windows: bool = True) -> list[str]:
     if not s["agent"]:
         return ["guest agent"]
@@ -230,4 +252,4 @@ async def vm_close(
     return await _call(vm, "POST", "/close", {k: v for k, v in body.items() if v is not None}, timeout + 30)
 
 
-TOOLS = [vm_job_start, vm_job_log, vm_job_stop, vm_jobs, vm_ready, vm_ps, vm_kill, vm_events, vm_tail, vm_close]
+TOOLS = [vm_job_start, vm_job_log, vm_job_stop, vm_jobs, vm_ready, vm_reboot, vm_ps, vm_kill, vm_events, vm_tail, vm_close]

@@ -3,18 +3,21 @@
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::api::{fail, Res};
+use crate::api::{fail, ApiErr, Res};
 use crate::joblog::{self, LOG_CAP};
 
 #[cfg(windows)]
 pub const DIR: &str = r"C:\ProgramData\utm-mcp\jobs";
 #[cfg(target_os = "linux")]
 pub const DIR: &str = "/var/lib/utm-mcp/jobs";
+/// Only so the unit tests build on the host; the helper runs on Windows and Linux.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub const DIR: &str = "/nonexistent";
 
 /// Job files are private to the helper's user (root on Linux).
 fn private(o: &mut OpenOptions) -> &mut OpenOptions {
@@ -23,8 +26,49 @@ fn private(o: &mut OpenOptions) -> &mut OpenOptions {
     o
 }
 const KEEP: Duration = Duration::from_secs(7 * 86_400);
+fn path_in(dir: &Path, id: &str, ext: &str) -> PathBuf {
+    dir.join(format!("{id}.{ext}"))
+}
+
 pub fn path(id: &str, ext: &str) -> PathBuf {
-    PathBuf::from(DIR).join(format!("{id}.{ext}"))
+    path_in(Path::new(DIR), id, ext)
+}
+
+/// Writes a private `<id>.<ext>`; fails if it exists.
+pub fn put(dir: &Path, id: &str, ext: &str, bytes: &[u8]) -> std::io::Result<()> {
+    private(OpenOptions::new().write(true).create_new(true))
+        .open(path_in(dir, id, ext))
+        .and_then(|mut f| f.write_all(bytes))
+}
+
+/// Reads `<id>.<ext>` and deletes it.
+pub fn take(dir: &Path, id: &str, ext: &str) -> Option<Vec<u8>> {
+    let p = path_in(dir, id, ext);
+    let b = fs::read(&p).ok()?;
+    let _ = fs::remove_file(p);
+    Some(b)
+}
+
+/// The runner's way to say the program never started: `{"code": 400, "error": "..."}`.
+pub fn put_err(dir: &Path, id: &str, e: &ApiErr) -> std::io::Result<()> {
+    let msg = e.1["error"].as_str().unwrap_or("job failed");
+    put(
+        dir,
+        id,
+        "err",
+        serde_json::json!({ "code": e.0, "error": msg })
+            .to_string()
+            .as_bytes(),
+    )
+}
+
+pub fn read_err(dir: &Path, id: &str) -> Option<ApiErr> {
+    let v: serde_json::Value =
+        serde_json::from_slice(&fs::read(path_in(dir, id, "err")).ok()?).ok()?;
+    Some(ApiErr::msg(
+        v["code"].as_u64()? as u16,
+        v["error"].as_str()?,
+    ))
 }
 
 pub fn now_secs() -> u64 {
@@ -79,7 +123,11 @@ pub fn read_exit(id: &str) -> Option<i32> {
 
 /// Deletes job files older than a week.
 pub fn prune() {
-    let Ok(dir) = fs::read_dir(DIR) else { return };
+    prune_in(Path::new(DIR), KEEP);
+}
+
+fn prune_in(dir: &Path, keep: Duration) {
+    let Ok(dir) = fs::read_dir(dir) else { return };
     for e in dir.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let old = e
@@ -87,7 +135,7 @@ pub fn prune() {
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > KEEP);
+            .is_some_and(|age| age > keep);
         if old
             && name
                 .split_once('.')
@@ -109,4 +157,51 @@ pub fn new_log() -> Res<(String, File)> {
         }
     }
     Err(fail("cannot find a free job id"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("utm-jobfiles-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    const ID: &str = "20231114-221320-00ab";
+
+    #[test]
+    fn req_and_err_round_trip() {
+        let d = scratch("rt");
+        put(&d, ID, "req", b"{\"argv\":[\"x\"]}").unwrap();
+        assert!(put(&d, ID, "req", b"again").is_err(), "create_new");
+        assert_eq!(take(&d, ID, "req").unwrap(), b"{\"argv\":[\"x\"]}");
+        assert!(take(&d, ID, "req").is_none(), "taken means deleted");
+        put_err(&d, ID, &ApiErr::msg(400, "cannot start x")).unwrap();
+        let e = read_err(&d, ID).unwrap();
+        assert_eq!((e.0, e.1["error"].as_str()), (400, Some("cannot start x")));
+        assert!(read_err(&d, "20231114-221320-00ac").is_none());
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn prune_removes_stale_req_and_err_only() {
+        let d = scratch("prune");
+        for ext in ["req", "err", "log"] {
+            put(&d, ID, ext, b"x").unwrap();
+        }
+        put(&d, "notes", "txt", b"x").unwrap();
+        prune_in(&d, Duration::from_secs(3600));
+        assert!(path_in(&d, ID, "req").exists(), "fresh files stay");
+        prune_in(&d, Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(20));
+        prune_in(&d, Duration::ZERO);
+        for ext in ["req", "err", "log"] {
+            assert!(!path_in(&d, ID, ext).exists(), "{ext}");
+        }
+        assert!(d.join("notes.txt").exists(), "foreign files stay");
+        let _ = fs::remove_dir_all(d);
+    }
 }

@@ -318,3 +318,57 @@ def test_ps_builds_its_query_and_close_converts_seconds(monkeypatch):
     assert calls[1][1] == "/ps"
     assert calls[2][:3] == ("POST", "/close", {"process": "notepad.exe", "discard": False, "timeout_ms": 7000, "kill": True})
     assert calls[3][2] == {"argv": ["a.exe"], "as": "user", "show": False}
+
+
+def test_reboot_powers_off_then_starts_from_the_host(monkeypatch):
+    Clock(monkeypatch)
+    calls, states = [], ["started", "started", "stopped"]
+    monkeypatch.setattr(guest, "is_windows", lambda vm: False)
+    monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=60: calls.append(("exec", argv[-1])))
+    monkeypatch.setattr(utm, "find", lambda vm: type("V", (), {"status": states.pop(0)})())
+    monkeypatch.setattr(utm, "start", lambda vm: calls.append(("start",)))
+    monkeypatch.setattr(utm, "stop", lambda vm, m: calls.append(("stop", m)))
+
+    async def ready(vm, timeout=180):
+        return {"ready": True}
+
+    monkeypatch.setattr(ops, "vm_ready", ready)
+    r = asyncio.run(ops.vm_reboot("vm"))
+    assert r == {"ready": True, "forced_off": False}
+    assert "poweroff" in calls[0][1] and calls[1:] == [("start",)]
+
+
+def test_reboot_forces_off_a_guest_that_hangs(monkeypatch):
+    Clock(monkeypatch)
+    calls = []
+    monkeypatch.setattr(guest, "is_windows", lambda vm: True)
+    monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=60: calls.append(argv[0]))
+    monkeypatch.setattr(utm, "find", lambda vm: type("V", (), {"status": "stopped" if ("stop", "force") in calls else "started"})())
+    monkeypatch.setattr(utm, "start", lambda vm: calls.append("start"))
+    monkeypatch.setattr(utm, "stop", lambda vm, m: calls.append(("stop", m)))
+
+    async def ready(vm, timeout=180):
+        return {"ready": True}
+
+    monkeypatch.setattr(ops, "vm_ready", ready)
+    r = asyncio.run(ops.vm_reboot("vm"))
+    assert r["forced_off"] and calls == ["shutdown.exe", ("stop", "force"), "start"]
+
+
+def test_reboot_ignores_the_agent_dropping_during_shutdown(monkeypatch):
+    Clock(monkeypatch)
+    calls = []
+    monkeypatch.setattr(guest, "is_windows", lambda vm: True)
+
+    def execute(vm, argv, timeout=60):
+        raise utm.UtmError("The virtual machine is not running.")
+
+    monkeypatch.setattr(utm, "execute", execute)
+    monkeypatch.setattr(utm, "find", lambda vm: type("V", (), {"status": "stopped"})())
+    monkeypatch.setattr(utm, "start", lambda vm: calls.append("start"))
+
+    async def ready(vm, timeout=180):
+        return {"ready": True}
+
+    monkeypatch.setattr(ops, "vm_ready", ready)
+    assert asyncio.run(ops.vm_reboot("vm"))["ready"] and calls == ["start"]

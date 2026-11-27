@@ -21,7 +21,7 @@ mod close;
 mod info;
 #[cfg(any(windows, target_os = "linux"))]
 mod job;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod jobfiles;
 #[cfg(any(windows, target_os = "linux"))]
 mod router;
@@ -35,7 +35,7 @@ mod shot;
 mod supervise;
 #[cfg(windows)]
 mod uac;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod ui;
 #[cfg(any(windows, target_os = "linux"))]
 mod wait;
@@ -52,8 +52,12 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("--supervise") => supervise::run(),
         Some("--session") => server::run(),
+        Some("--job") => match std::env::args().nth(2) {
+            Some(id) => job::runner(&id),
+            None => std::process::exit(2),
+        },
         _ => {
-            eprintln!("usage: utm-helper --supervise | --session");
+            eprintln!("usage: utm-helper --supervise | --session | --job <id>");
             std::process::exit(2);
         }
     }

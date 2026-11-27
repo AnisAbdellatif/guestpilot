@@ -1,3 +1,6 @@
+import hashlib
+import urllib.error
+
 import pytest
 
 from utm_mcp import guest, transfer, utm
@@ -20,6 +23,8 @@ def linux(monkeypatch, tmp_path):
     monkeypatch.setattr(utm, "execute", execute)
     monkeypatch.setattr(guest, "is_windows", lambda vm: False)
     monkeypatch.setattr(guest, "BIN", tmp_path)
+    monkeypatch.setattr(transfer, "guest_ipv4", lambda vm: "10.0.0.5")
+    monkeypatch.setattr(transfer, "host_ip_facing", lambda ip: "10.0.0.1")
     monkeypatch.setattr(transfer, "transfer", lambda vm, local, path, upload: seen["pushed"].append((local.name, path, upload)))
     monkeypatch.setattr(guest, "call", lambda vm, method, path, body=None, query=None, timeout=60: {"version": "0.4.0", "user": "xubuntu", "session": "active"})
     return seen
@@ -44,9 +49,10 @@ def test_install_picks_the_arch_binary_and_keeps_the_token_out_of_argv(linux, ma
     assert out == "installed: helper 0.4.0 as root, user xubuntu, session active"
     assert linux["pushed"] == [(binary, "/var/lib/utm-mcp/utm-helper", False)]
     scripts = [a[2] for a in linux["argv"] if a[:2] == ["/bin/sh", "-c"]]
-    assert len(scripts) == 2
+    assert len(scripts) == 3
     assert "/dev/urandom" in scripts[0] and "> /var/lib/utm-mcp/token" in scripts[0]
     assert "ExecStart=/var/lib/utm-mcp/utm-helper --supervise" in scripts[1] and "Restart=always" in scripts[1]
+    assert "ufw allow from 10.0.0.1 to any port 47123 proto tcp" in scripts[2] and "firewall-cmd" in scripts[2]
     # the token is made inside the guest: nothing sent to it can contain a hex token
     assert not any(len(tok) >= 32 and set(tok) <= set("0123456789abcdef") for a in linux["argv"] for tok in " ".join(a).split())
 
@@ -60,6 +66,7 @@ def test_install_rejects_other_architectures(linux):
 
 def test_install_needs_the_built_binary(linux, monkeypatch, tmp_path):
     monkeypatch.setattr(guest, "BIN", tmp_path / "empty")
+    monkeypatch.setattr(guest.urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(urllib.error.URLError("offline")))
     with pytest.raises(utm.UtmError, match="build_helper"):
         guest.install_helper("vm")
 
@@ -68,3 +75,103 @@ def test_install_reports_a_failing_prepare(linux, monkeypatch):
     monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=60: utm.ExecResult(0 if argv[0] == "uname" else 1, "aarch64" if argv[0] == "uname" else "", "mkdir: denied", False))
     with pytest.raises(utm.UtmError, match="preparing the guest failed"):
         guest.install_helper("vm")
+
+
+class _Resp:
+    def __init__(self, data):
+        self.data = data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+    def read(self):
+        return self.data
+
+
+@pytest.fixture
+def release(monkeypatch, tmp_path):
+    bin_dir = tmp_path / "bin"
+    monkeypatch.setattr(guest, "BIN", bin_dir)
+    monkeypatch.setattr(guest.importlib.metadata, "version", lambda n: "9.9.9")
+    files = {"utm-helper-linux-x64": b"elf-bytes"}
+    urls = []
+
+    def urlopen(url, timeout=None):
+        urls.append(url)
+        base, _, name = url.rpartition("/")
+        if name == "SHA256SUMS":
+            return _Resp("".join(f"{hashlib.sha256(v).hexdigest()} *{k}\n" for k, v in files.items()).encode())
+        if name in files:
+            return _Resp(files[name])
+        raise urllib.error.HTTPError(url, 404, "nope", {}, None)
+
+    monkeypatch.setattr(guest.urllib.request, "urlopen", urlopen)
+    return bin_dir, files, urls
+
+
+def test_binary_downloads_verifies_and_writes_atomically(release):
+    bin_dir, files, urls = release
+    exe = guest.binary("utm-helper-linux-x64")
+    assert exe.read_bytes() == b"elf-bytes" and not list(bin_dir.glob("*.part"))
+    assert urls[0] == "https://github.com/AnisAbdellatif/utm-mcp/releases/download/v9.9.9/SHA256SUMS"
+    urls.clear()
+    guest.binary("utm-helper-linux-x64")  # present: no network
+    assert urls == []
+
+
+def test_binary_rejects_a_hash_mismatch(release):
+    bin_dir, files, _ = release
+    real = files["utm-helper-linux-x64"]
+    files["utm-helper-linux-x64"] = b"tampered"  # SHA256SUMS now describes the tampered bytes...
+    orig = guest._download
+    guest._download = lambda url: real if url.endswith("x64") else orig(url)  # ...but the file served differs
+    try:
+        with pytest.raises(utm.UtmError, match="SHA256"):
+            guest.binary("utm-helper-linux-x64")
+    finally:
+        guest._download = orig
+    assert not (bin_dir / "utm-helper-linux-x64").exists()
+
+
+def test_binary_not_in_the_release_points_at_the_build_script(release):
+    with pytest.raises(utm.UtmError, match="build_helper"):
+        guest.binary("utm-helper-linux-arm64")
+
+
+def test_uninstall_linux_removes_unit_firewall_and_files(linux):
+    assert guest.uninstall_helper("vm").startswith("uninstalled")
+    script = [a[2] for a in linux["argv"] if a[:2] == ["/bin/sh", "-c"]][-1]
+    for part in ("ufw delete allow", "--remove-rich-rule", "systemctl disable --now utm-mcp-helper", "/etc/systemd/system/utm-mcp-helper.service", "daemon-reload", "pkill -x utm-helper", "rm -rf /var/lib/utm-mcp"):
+        assert part in script
+
+
+def test_uninstall_windows_removes_task_rule_and_folder(linux, monkeypatch):
+    monkeypatch.setattr(guest, "is_windows", lambda vm: True)
+    guest._conn["vm"] = ("1.2.3.4", "t")
+    assert guest.uninstall_helper("vm").startswith("uninstalled")
+    script = linux["argv"][-1][-1]
+    for part in ("Unregister-ScheduledTask -TaskName 'utm-mcp-helper'", "Remove-NetFirewallRule", "Stop-Process -Name utm-helper", r"Remove-Item -Recurse -Force 'C:\ProgramData\utm-mcp'"):
+        assert part in script
+    assert "vm" not in guest._conn
+
+
+def test_uninstall_failure_is_reported(linux, monkeypatch):
+    monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=60: utm.ExecResult(1, "", "boom", False))
+    with pytest.raises(utm.UtmError, match="uninstall failed"):
+        guest.uninstall_helper("vm")
+
+
+@pytest.mark.parametrize("xkb, expected", [({"layout": "de,us", "variant": "nodeadkeys,"}, "de"), ({"layout": "us", "variant": ""}, "en-us")])
+def test_detect_prefers_the_helper_xkb(linux, monkeypatch, xkb, expected):
+    monkeypatch.setattr(guest, "call", lambda vm, method, path, **k: {"xkb": xkb})
+    assert guest.detect("vm")[0] == expected
+    assert not any(a[:2] == ["/bin/sh", "-c"] for a in linux["argv"])  # localectl not consulted
+
+
+def test_detect_falls_back_to_localectl_without_xkb(linux, monkeypatch):
+    monkeypatch.setattr(guest, "call", lambda vm, method, path, **k: {})
+    monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=60: utm.ExecResult(0, "X11 Layout: fr\n", "", False))
+    assert guest.detect("vm")[0] == "fr"

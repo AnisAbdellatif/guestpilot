@@ -1,12 +1,20 @@
-"""Exercises the helper on a real Linux (X11) VM. Run: UTM_TEST_VM=<name> uv run python tests/vm_smoke_linux.py"""
+"""Exercises the helper on a real Linux (X11) VM with the helper installed, logged in, QMP on.
+
+Run: UTM_TEST_LINUX_VM=<name> [UTM_TEST_APP=mousepad] uv run pytest tests/test_vm_linux.py
+UTM_TEST_APP is a GTK text editor that asks to save on close (title contains the capitalized name).
+"""
 
 import asyncio
 import os
 import time
 
+import pytest
+
 from utm_mcp import desktop as d, guest, ops, server, utm
 
-VM = os.environ.get("UTM_TEST_VM", "Xubuntu")
+VM = os.environ.get("UTM_TEST_LINUX_VM", "")
+APP = os.environ.get("UTM_TEST_APP", "mousepad")
+pytestmark = pytest.mark.skipif(not VM, reason="set UTM_TEST_LINUX_VM to a running Linux (X11) VM with the helper installed")
 res = []
 
 
@@ -42,22 +50,24 @@ async def main():
     await step("run groups", d.vm_run_user(VM, ["id", "-G"]), lambda r: len(r["stdout"].split()) > 1)
     await fails("run missing", d.vm_run_user(VM, ["/no/such"]), 400)
     await step("run timeout", d.vm_run_user(VM, ["sleep", "5"], timeout=1), lambda r: r["timed_out"])
-    app = await step("open terminal", d.vm_run_user(VM, ["xfce4-terminal", "--disable-server", "--title", "smoke"], wait=False), lambda r: r["pid"] > 0)
-    w = await step("wait window", d.vm_wait(VM, "window", title="smoke", timeout=20), lambda r: r["ok"])
-    wins = await step("windows", d.vm_windows(VM), lambda r: "smoke" in r)
+    await step("layout from xkb", asyncio.to_thread(guest.layout, vm_id, True), lambda r: r[1].startswith("detected from XKBLAYOUT="))
+    await step("open app", d.vm_run_user(VM, [APP], wait=False), lambda r: r["pid"] > 0)
+    w = await step("wait window", d.vm_wait(VM, "window", title=APP.capitalize(), timeout=20), lambda r: r["ok"])
+    wins = await step("windows", d.vm_windows(VM), lambda r: APP.capitalize() in r)
     hwnd = w["window"]["hwnd"] if w and w.get("window") else None
     if hwnd:
         for a in ("maximize", "restore", "minimize", "focus"):
             await step(f"window {a}", d.vm_window(VM, hwnd, a), lambda r: r.get("ok", True))
-        await step("foreground", d.vm_wait(VM, "foreground", title="smoke", timeout=5), lambda r: r["ok"])
+        await step("foreground", d.vm_wait(VM, "foreground", title=APP.capitalize(), timeout=5), lambda r: r["ok"])
         await step("shot window", server.vm_screenshot(VM, hwnd=hwnd), lambda r: isinstance(r, list))
+        await step("ui tree", d.vm_ui_tree(VM, hwnd, max_depth=8), lambda r: "Document" in r or "Edit" in r)
+        await step("ui act set_value", d.vm_ui_act(VM, "set_value", role="Edit", value="utm-helper ✓", hwnd=hwnd), lambda r: r.get("ok"))
     await step("shot full", server.vm_screenshot(VM, max_width=640), lambda r: r is not None)
     await step("clip set", server.vm_clipboard(VM, "hé ✓ linux"))
     await step("clip get", server.vm_clipboard(VM), lambda r: r == "hé ✓ linux")
-    await step("ps", ops.vm_ps(VM, name="xfce4-terminal", sample_ms=200), lambda r: "cpu_percent" in r and "xubuntu" in r)
+    await step("ps", ops.vm_ps(VM, name=APP, sample_ms=200), lambda r: "cpu_percent" in r)
     if hwnd:
-        await step("close", ops.vm_close(VM, hwnd=hwnd, timeout=3), lambda r: r["closed"] or r["killed"])
-    await fails("ui tree 422", d.vm_ui_tree(VM), 422)
+        await step("close answers the save prompt", ops.vm_close(VM, hwnd=hwnd, timeout=5), lambda r: r["dialogs"] and r["dialogs"][0]["clicked"])
     await fails("wait uac 422", d.vm_wait(VM, "uac", timeout=1), 422)
     j = await step("job start", ops.vm_job_start(VM, ["/bin/sh", "-c", "for i in 1 2 3; do echo line$i; sleep 1; done; exit 7"]), lambda r: r["id"])
     if j:
@@ -74,6 +84,8 @@ async def main():
         await step("job stop", ops.vm_job_stop(VM, j2["id"]), lambda r: not r["running"])
     await step("ready", ops.vm_ready(VM, timeout=10), lambda r: r["ready"])
     print(f"\n{sum(c for _, c in res)}/{len(res)} passed")
+    assert all(c for _, c in res), [n for n, c in res if not c]
 
 
-asyncio.run(main())
+def test_vm_linux():
+    asyncio.run(main())

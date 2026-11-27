@@ -8,9 +8,9 @@ use tiny_http::{Method, Request};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 use crate::api::{self, ApiErr, Reply, Res};
-use crate::{clip, close, info, job, ps, run, shot, wait, wins};
 #[cfg(windows)]
-use crate::{uac, ui};
+use crate::uac;
+use crate::{clip, close, info, job, ps, run, shot, ui, wait, wins};
 
 /// COM stays initialized for the lifetime of a request thread (UI Automation needs it).
 #[cfg(windows)]
@@ -49,14 +49,10 @@ pub fn route(req: &mut Request) -> Res<Reply> {
         (Method::Put, "/clipboard") => json(clip::set(api::body(req)?)),
         (Method::Post, "/run") => json(run::run(api::body(req)?)),
         (Method::Post, "/window") => json(wins::act(api::body(req)?)),
-        #[cfg(not(windows))]
-        (Method::Post, "/ui/tree" | "/ui/act" | "/uac") => {
-            Err(ApiErr::msg(422, format!("{path} needs Windows")))
-        }
-        #[cfg(windows)]
         (Method::Post, "/ui/tree") => json(ui::tree(api::body(req)?)),
-        #[cfg(windows)]
         (Method::Post, "/ui/act") => json(ui::act(api::body(req)?)),
+        #[cfg(not(windows))]
+        (Method::Post, "/uac") => Err(ApiErr::msg(422, "/uac needs Windows")),
         #[cfg(windows)]
         (Method::Post, "/uac") => json(uac::uac(api::body(req)?)),
         (Method::Post, "/wait") => json(wait::wait(api::body(req)?)),

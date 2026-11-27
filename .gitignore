@@ -5,3 +5,9 @@ __pycache__/
 .cldr-cache/
 src/utm_mcp/bin/
 helper/target/
+
+# tokenade — per-project cache / scaffold flag / dedup refs
+.tokenade/
+
+# tokenade — legacy per-project embedding model cache (now global)
+.fastembed_cache/

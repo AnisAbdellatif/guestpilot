@@ -1,7 +1,5 @@
 //! Finding a save prompt in a UI Automation tree and choosing its "don't save" button. Pure over
 //! the JSON `/ui/tree` serves, so it is tested against a tree dumped from real Notepad.
-#![cfg_attr(target_os = "linux", allow(dead_code))] // only the Windows /close reads UIA trees
-
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,7 +78,17 @@ pub fn whole(tree: &Value) -> Option<Dialog> {
 /// ContentDialog `SecondaryButton`, Win32 `CommandButton_7` / `7` (IDNO); then names.
 pub fn pick_discard(buttons: &[Button]) -> Option<usize> {
     const IDS: [&str; 3] = ["SecondaryButton", "CommandButton_7", "7"];
-    const NAMES: [&str; 3] = ["don't save", "nicht speichern", "no"];
+    const NAMES: [&str; 9] = [
+        "don't save",
+        "nicht speichern",
+        "no",
+        "close without saving",
+        "discard",
+        "discard changes",
+        "without saving",
+        "do not save",
+        "don't save changes",
+    ];
     let norm = |s: &str| s.replace('\u{2019}', "'").to_lowercase();
     let find = |keep: &dyn Fn(&Button, &str) -> bool, keys: &[&str]| {
         keys.iter().find_map(|k| {
@@ -171,6 +179,36 @@ mod tests {
         );
         assert_eq!(pick_discard(&[b("Save", "P"), b("Cancel", "C")]), None);
         assert_eq!(pick_discard(&[]), None);
+    }
+
+    #[test]
+    fn a_linux_prompt_is_a_separate_window_with_its_buttons() {
+        let tree = serde_json::json!({ "role": "Window", "name": "Question", "children": [
+            { "role": "Text", "name": "Save the changes before closing?" },
+            { "role": "Button", "name": "Cancel" },
+            { "role": "Button", "name": "Save As\u{2026}" },
+            { "role": "Button", "name": "Close without Saving" },
+        ]});
+        let d = whole(&tree).unwrap();
+        assert_eq!(d.title, "Question");
+        assert_eq!(pick_discard(&d.buttons), Some(2));
+    }
+
+    #[test]
+    fn discard_names_are_case_insensitive() {
+        for n in [
+            "Close Without Saving",
+            "Discard",
+            "DISCARD CHANGES",
+            "Without Saving",
+        ] {
+            assert_eq!(
+                pick_discard(&[b("Save", ""), b(n, ""), b("Cancel", "")]),
+                Some(1),
+                "{n}"
+            );
+        }
+        assert_eq!(pick_discard(&[b("Save As", ""), b("Cancel", "")]), None);
     }
 
     #[test]

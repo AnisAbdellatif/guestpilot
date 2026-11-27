@@ -16,16 +16,18 @@ lifecycle, guest commands with real output, fast file transfer, screenshots, key
 | `vm_run_user` | start a program as the user, an elevated admin (`as_="admin"`, no prompt) or SYSTEM (GUI apps too), optionally wait for its output | Windows helper |
 | `vm_uac` | inspect / allow / deny a UAC prompt on the secure desktop; QMP keys as fallback | Windows helper (QMP fallback) |
 | `vm_windows`, `vm_window` | list top-level windows; focus / minimize / maximize / restore / close one | Windows helper |
-| `vm_ui_tree`, `vm_ui_act` | read a window's UI Automation tree; invoke / set value / toggle / select a control by name | Windows helper |
+| `vm_ui_tree`, `vm_ui_act` | read a window's UI Automation (Linux: AT-SPI) tree; invoke / set value / toggle / select a control by name | Windows or Linux helper |
 | `vm_wait` | wait for a window, its absence, foreground, a process exit, a UAC prompt or the screen to settle | Windows helper |
 | `vm_ready` | wait until the agent answers and, on Windows, the helper reports an unlocked, logged-in desktop; `ready:false` + `missing` on timeout | guest agent (+ Windows helper) |
+| `vm_reboot` | reboot as clean shutdown + fresh start from the host, then wait like `vm_ready` (in-guest reboots often hang in UTM, utmapp/UTM#3344) | guest agent |
 | `vm_job_start`, `vm_job_log`, `vm_job_stop`, `vm_jobs` | long commands that outlive a call: output kept in a log you stream with `next_offset` (`wait=N` blocks for new text), stop kills the tree | Windows helper |
 | `vm_ps`, `vm_kill` | process list (name / user filter, memory order, optional CPU sampling), kill one or its tree | Windows helper |
 | `vm_events` | Windows event log as JSON (log, provider, level, time window, text filter) | guest agent |
 | `vm_tail` | last lines of a guest text file (Windows or Linux), capped at 256 KB | guest agent |
 | `vm_close` | close windows by hwnd / pid / process, answering "save changes?" prompts ("Don't save" by default), killing what stays open | Windows helper |
 | `vm_info` | user, session (active/locked/uac), desktop, screens and scale, keyboard layout, foreground window | Windows helper |
-| `vm_helper_install` | install (or update) of the in-session helper | Windows guest agent, `scripts/build_helper.sh` run once |
+| `vm_helper_install` | install (or update) of the in-session helper; downloads the release binary if `bin/` lacks it | guest agent |
+| `vm_helper_uninstall` | stop the helper, remove its task/unit, firewall rule and files | guest agent |
 | `vm_enable_qmp` | add the QMP argument to a stopped VM | — |
 
 Everything past lifecycle and snapshots needs a QEMU-backend VM. Apple Virtualization VMs have no
@@ -79,9 +81,15 @@ guest agent or QEMU monitor.
     with that env, `system` = root without a desktop), jobs, `vm_ps`/`vm_kill`, `vm_clipboard`/`vm_paste`,
     `vm_info`, `vm_wait` (except `for_="uac"`), and on X11 `vm_screenshot` (incl. `hwnd`),
     `vm_windows`, `vm_window`.
-  - `vm_close` has no save-prompt answering (`dialogs` is always `[]`; leftovers go to `left` or are
-    killed). `vm_ui_tree`, `vm_ui_act`, `vm_uac` are Windows only (HTTP 422). On Wayland screenshots
-    and windows are unsupported (screenshots fall back to QMP).
+  - Firewall: when ufw or firewalld is active, install admits port 47123 from the host's address only
+    (uninstall removes the rule); with another firewall, admit it yourself.
+  - `vm_ui_tree` / `vm_ui_act` use AT-SPI (roles are mapped to the UI Automation names: `Button`, `Window`,
+    `Edit`, `Document`); apps must expose accessibility (GTK/Qt do; set `GTK_MODULES`/`QT_ACCESSIBILITY=1` if
+    a tree is empty). `vm_close` answers save prompts (a separate dialog window of the same process) like on
+    Windows. `vm_uac` and `vm_wait for=uac` are Windows only (HTTP 422). `/info` carries `xkb`
+    (`layout`, `variant`) on X11. On Wayland screenshots
+    and windows are unsupported (screenshots fall back to QMP): capture needs the desktop portal (a
+    human click per session) and window control has no cross-desktop API.
   - `vm_ready` on Linux: agent only until the helper is installed, then it also needs a logged-in,
     active (unlocked) session.
 
@@ -112,14 +120,16 @@ The QMP and QEMUHelper-container findings come from
   en-us, and the result says so.
   - Windows: the focused window's layout via the helper, else the user's default from the registry.
   - Linux: `localectl` / `/etc/default/keyboard`.
-- Jobs (`vm_job_start`) are owned by the helper's `--session` child. If the supervisor restarts it
-  (session change, crash), running jobs lose their pipes (the program may die on its next write)
-  and report `running: false` with no exit code. Logs live in `C:\ProgramData\utm-mcp\jobs`, capped at
-  64 MB each, and are deleted after 7 days; `vm_tail` reads them too.
+- Jobs (`vm_job_start`) each run under their own runner process (`utm-helper --job <id>`, SYSTEM / root,
+  detached), so they survive helper and session-child restarts (session change, crash). Stopping or
+  reinstalling the helper service kills them (Linux: the unit's cgroup; Windows: the reinstall kills the
+  helper's processes). Logs live in `C:\ProgramData\utm-mcp\jobs` (Linux `/var/lib/utm-mcp/jobs`), capped at
+  64 MB each, and are deleted after 7 days
 - `vm_close` finds a save prompt through UI Automation: a prompt drawn inside the window (WinUI
   `ContentDialog`, Win11 Notepad) or a window of its own (Win32 MessageBox / TaskDialog), and
   clicks "Don't save" by AutomationId (`SecondaryButton`, `CommandButton_7`), then by name
-  (`Don't save`, `Nicht speichern`, `No`). Windows 11 Notepad by default restores unsaved tabs and
+  (`Don't save`, `Nicht speichern`, `No`, and on Linux `Close without Saving`, `Discard`, `Discard Changes`,
+  `Without Saving`). Windows 11 Notepad by default restores unsaved tabs and
   closes with no prompt; to get the prompt, switch Settings → "When Notepad starts" to "Start new
   session and discard unsaved changes". A killed Notepad restores its tabs on the next start.
 - `vm_events` / `vm_tail` pass every value to PowerShell as a single-quoted literal inside
@@ -147,7 +157,10 @@ Then, once per VM: stop it, call `vm_enable_qmp`, and start it again.
 For Windows and Linux guests, build the helper once (needs Rust and
 [cargo-xwin](https://github.com/rust-cross/cargo-xwin); it depends on
 [desktop-kit](https://github.com/AnisAbdellatif/desktop-kit)): `scripts/build_helper.sh`, then
-call `vm_helper_install`.
+call `vm_helper_install`. Without a local build, `vm_helper_install` downloads the binary for this
+package version from the GitHub release (`v<version>`, verified against `SHA256SUMS`) into
+`src/utm_mcp/bin/`. Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the four
+binaries and publishes them with `SHA256SUMS`.
 
 ## Security
 
@@ -157,12 +170,13 @@ SYSTEM and Administrators (`C:\ProgramData\utm-mcp`), and the firewall rule admi
 subnet (UTM's VM network). Use it on test VMs you control. Credential prompts (UAC asking for a
 password) can only be denied; a password is never typed.
 On Linux the helper runs as **root** with the token in `/var/lib/utm-mcp/token` (0600, root only);
-it opens no firewall rule, so a guest firewall must admit port 47123 from the VM subnet.
+the installer opens port 47123 for the host's address when ufw or firewalld is active (any other guest
+firewall must admit it); `vm_helper_uninstall` removes the rule, the unit and `/var/lib/utm-mcp`.
 
 ## Develop
 
 ```sh
-uv run pytest
+uv run pytest               # VM tests skip unless UTM_TEST_VM (Windows) / UTM_TEST_LINUX_VM (+ UTM_TEST_APP) is set
 (cd helper && cargo test)   # pure parts run on the Mac
 scripts/build_helper.sh     # cross-builds src/utm_mcp/bin/utm-helper-{arm64,x64}.exe and utm-helper-linux-{arm64,x64}
 ```

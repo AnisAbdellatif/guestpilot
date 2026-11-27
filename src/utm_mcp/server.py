@@ -24,7 +24,8 @@ mcp = MCPServer(
         "max_width= to shrink; it also shows the lock screen). For raw input use vm_key / vm_type / vm_click with coordinates from the latest "
         "full-screen screenshot; those need QMP, enabled once per VM with vm_enable_qmp. vm_type "
         "follows the guest's keyboard layout; for long or non-typable text use vm_paste. "
-        "Operating the guest: vm_ready after vm_start, a reboot or a QMP change (waits for the agent, "
+        "Operating the guest: reboot with vm_reboot, never reboot/shutdown /r inside the guest (UTM often hangs on a warm reset); "
+        "vm_ready after vm_start or a QMP change (waits for the agent, "
         "and with the helper installed for a logged-in, active session). For anything slower than a "
         "minute (builds, installers, servers) use vm_job_start and follow it with vm_job_log "
         "(wait=N, pass next_offset back) instead of a long vm_exec timeout; vm_jobs lists them, "
@@ -201,6 +202,13 @@ async def vm_helper_install(vm: str) -> str:
     vm_ui_tree, vm_ui_act, vm_wait, vm_info, vm_uac, vm_clipboard/vm_paste, helper screenshots and
     the live keyboard layout for vm_type."""
     return await _run(guest.install_helper, (await _run(utm.find, vm)).id)
+
+
+@mcp.tool()
+async def vm_helper_uninstall(vm: str) -> str:
+    """Removes the helper from a Windows or Linux guest: stops it, deletes the scheduled task / systemd
+    unit and the firewall rule vm_helper_install made, and the helper's folder (binary and token)."""
+    return await _run(guest.uninstall_helper, (await _run(utm.find, vm)).id)
 
 
 @mcp.tool()

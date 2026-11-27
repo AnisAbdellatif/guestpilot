@@ -2,34 +2,38 @@
 //! `<id>.exit`, the pid and start time to `<id>.json`, all under `C:\ProgramData\utm-mcp\jobs`
 //! (SYSTEM / Administrators only, like the token).
 //!
-//! shortcut: the pipes belong to the `--session` child; if the supervisor restarts it, running
-//! jobs lose their reader (the program may die on its next write) and no `.exit` is written for
-//! them; they report `running: false` without an exit code. Fine for test VMs.
+//! Each job has its own runner, `utm-helper --job <id>`, started detached by `/job/start` as
+//! SYSTEM / root, so a job survives the session child and helper restarts. `start` hands the
+//! request over as `<id>.req`; the runner answers with `<id>.json` (started) or `<id>.err` (not).
 
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use desktop_kit::process::{self, ProcessInfo};
 #[cfg(windows)]
 use desktop_kit::session;
 use desktop_kit::system::spawn::{self, Spawn};
 use desktop_kit::system::token;
+use desktop_kit::system::Who;
 use desktop_kit::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::api::{bad, fail, ApiErr, Res};
-use crate::jobfiles::{new_log, path, prune, pump, read_exit, write_exit, Log, DIR};
+use crate::jobfiles::{
+    new_log, path, prune, pump, put, put_err, read_err, read_exit, take, write_exit, Log, DIR,
+};
 use crate::joblog::{self, LOG_CAP};
 use crate::{check, run};
 
 const MAX_REPLY: usize = 1 << 20;
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct StartReq {
     argv: Vec<String>,
     cwd: Option<String>,
@@ -62,47 +66,140 @@ struct Meta {
     argv0: String,
 }
 
+const WAIT_STARTED: Duration = Duration::from_secs(5);
+
 pub fn start(r: StartReq) -> Res<Value> {
     if r.argv.is_empty() {
         return Err(bad("argv must name an executable"));
     }
-    #[cfg(windows)]
-    let tok = token::for_session(run::who(&r.who)?, session::current_session_id())
-        .map_err(check::token_err)?;
-    #[cfg(target_os = "linux")]
-    let tok = token::for_session(run::who(&r.who)?).map_err(check::token_err)?;
+    let who = run::who(&r.who)?;
+    // fail fast with 403 / 409 before a runner is started
+    let tok = session_token(who)?;
+    drop(tok);
     fs::create_dir_all(DIR).map_err(|e| fail(format!("cannot create the jobs folder: {e}")))?;
     prune();
-    let (id, file) = new_log()?;
-    let spawned = spawn::spawn(Spawn {
+    // the id is reserved by the empty log file; the runner appends to it
+    let (id, _) = new_log()?;
+    let dir = Path::new(DIR);
+    let req = serde_json::to_vec(&r).map_err(fail)?;
+    if let Err(e) = put(dir, &id, "req", &req).and_then(|()| spawn_runner(&id)) {
+        let _ = fs::remove_file(path(&id, "req"));
+        let _ = fs::remove_file(path(&id, "log"));
+        return Err(fail(format!("cannot start the job runner: {e}")));
+    }
+    let until = Instant::now() + WAIT_STARTED;
+    while Instant::now() < until {
+        if let Some(e) = read_err(dir, &id) {
+            return Err(e);
+        }
+        if let Ok(m) = load(&id) {
+            return Ok(json!({ "id": id, "pid": m.pid }));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(fail("the job did not start in time"))
+}
+
+#[cfg(windows)]
+fn session_token(who: Who) -> Res<token::OwnedHandle> {
+    token::for_session(who, session::current_session_id()).map_err(check::token_err)
+}
+
+#[cfg(target_os = "linux")]
+fn session_token(who: Who) -> Res<token::Identity> {
+    token::for_session(who).map_err(check::token_err)
+}
+
+/// Starts `current_exe --job <id>` detached from this process.
+#[cfg(target_os = "linux")]
+fn spawn_runner(id: &str) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    extern "C" {
+        fn setsid() -> i32;
+    }
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["--job", id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and touches no Rust state
+    unsafe {
+        cmd.pre_exec(|| match setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    // reaped on a thread so a runner that ends while the helper lives is no zombie
+    let mut child = cmd.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Windows: SYSTEM in the current session, no window, no pipes.
+#[cfg(windows)]
+fn spawn_runner(id: &str) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    let tok = session_token(Who::System).map_err(|e| std::io::Error::other(e.1.to_string()))?;
+    spawn::spawn(Spawn {
+        token: &tok,
+        argv: &[exe, "--job".into(), id.into()],
+        cwd: None,
+        show: false,
+        capture: false,
+    })
+    .map(drop)
+    .map_err(std::io::Error::other)
+}
+
+/// `--job <id>`: runs one job to its end. Outlives the HTTP server and the session child.
+pub fn runner(id: &str) {
+    if !joblog::valid_id(id) {
+        std::process::exit(2);
+    }
+    let dir = Path::new(DIR);
+    let req = take(dir, id, "req").and_then(|b| serde_json::from_slice::<StartReq>(&b).ok());
+    let started = match req {
+        Some(r) => launch(id, r),
+        None => Err(fail("cannot read the job request")),
+    };
+    if let Err(e) = started {
+        let _ = put_err(dir, id, &e);
+        let _ = fs::remove_file(path(id, "log"));
+    }
+}
+
+/// Starts the program, records it, and returns only after it ended. `Err` means it never started.
+fn launch(id: &str, r: StartReq) -> Res<()> {
+    let tok = session_token(run::who(&r.who)?)?;
+    let file = fs::OpenOptions::new()
+        .append(true)
+        .open(path(id, "log"))
+        .map_err(|e| fail(format!("cannot open the job log: {e}")))?;
+    let mut child = spawn::spawn(Spawn {
         token: &tok,
         argv: &r.argv,
         cwd: r.cwd.as_deref(),
         show: r.show,
         capture: true,
-    });
-    let mut child = match spawned {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = fs::remove_file(path(&id, "log"));
-            return Err(check::spawn_err(e));
-        }
-    };
+    })
+    .map_err(check::spawn_err)?;
     let pid = child.pid;
     let started = process::list()
         .ok()
         .and_then(|l| l.into_iter().find(|p| p.pid == pid))
         .and_then(|p| p.started);
     let meta = Meta {
-        id: id.clone(),
+        id: id.to_owned(),
         pid,
         started,
         argv0: r.argv[0].clone(),
     };
-    let saved = serde_json::to_vec(&meta).map(|b| fs::write(path(&id, "json"), b));
+    let saved = serde_json::to_vec(&meta).map(|b| fs::write(path(id, "json"), b));
     if !matches!(saved, Ok(Ok(()))) {
         child.kill();
-        let _ = fs::remove_file(path(&id, "log"));
         return Err(fail("cannot write the job record"));
     }
     let log = Arc::new(Log {
@@ -119,21 +216,19 @@ pub fn start(r: StartReq) -> Res<Value> {
             flag
         })
         .collect();
-    let job = id.clone();
-    std::thread::spawn(move || {
-        let code = loop {
-            if let Some(c) = child.wait(Duration::from_secs(1)) {
-                break c;
-            }
-        };
-        // a grandchild holding a pipe open must not delay the exit file for long
-        let grace = std::time::Instant::now() + Duration::from_millis(500);
-        while std::time::Instant::now() < grace && !done.iter().all(|d| d.load(Ordering::SeqCst)) {
-            std::thread::sleep(Duration::from_millis(10));
+    let code = loop {
+        if let Some(c) = child.wait(Duration::from_secs(1)) {
+            break c;
         }
-        write_exit(&job, code as i32);
-    });
-    Ok(json!({ "id": id, "pid": pid }))
+    };
+    // a grandchild holding a pipe open must not delay the exit file for long
+    let grace = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < grace && !done.iter().all(|d| d.load(Ordering::SeqCst)) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // first writer wins: a /job/stop that already wrote -1 keeps it
+    write_exit(id, code as i32);
+    Ok(())
 }
 
 fn load(id: &str) -> Res<Meta> {
@@ -202,7 +297,7 @@ pub fn stop(r: StopReq) -> Res<Value> {
     let m = load(&r.id)?;
     let alive = alive_map();
     let (running, _) = state(&m, &alive);
-    // the exit file goes first, so the waiter thread's real exit code (from our kill) loses
+    // the exit file goes first, so the runner's real exit code (from our kill) loses
     if running && write_exit(&m.id, -1) {
         match process::kill(m.pid, r.tree) {
             Ok(()) | Err(Error::NotFound(_)) => {}
