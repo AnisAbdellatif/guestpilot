@@ -1,5 +1,6 @@
 //! Finding a save prompt in a UI Automation tree and choosing its "don't save" button. Pure over
 //! the JSON `/ui/tree` serves, so it is tested against a tree dumped from real Notepad.
+#![cfg_attr(target_os = "linux", allow(dead_code))] // only the Windows /close reads UIA trees
 
 use serde_json::Value;
 

@@ -3,14 +3,19 @@
 
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use desktop_kit::system::{desktop, uac};
 use desktop_kit::window::{self, WindowInfo};
 use desktop_kit::{capture, image, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+#[cfg(windows)]
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
+#[cfg(target_os = "linux")]
+use crate::api::ApiErr;
 use crate::api::{bad, Res};
 use crate::wins::window_json;
 
@@ -56,6 +61,19 @@ fn thumb() -> Result<Vec<u8>> {
     Ok(image::to_gray(&small))
 }
 
+#[cfg(target_os = "linux")]
+fn process_gone(pid: u32) -> bool {
+    // gone, or a zombie (state `Z`: after the `)` ending the command name)
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            s.rsplit_once(')')
+                .map(|(_, r)| r.trim_start().starts_with('Z'))
+        })
+        .unwrap_or(true)
+}
+
+#[cfg(windows)]
 fn process_gone(pid: u32) -> bool {
     unsafe {
         match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
@@ -94,6 +112,10 @@ pub fn wait(r: WaitReq) -> Res<Value> {
             known.join(", ")
         )));
     }
+    #[cfg(target_os = "linux")]
+    if r.what == "uac" {
+        return Err(ApiErr::msg(422, "waiting for UAC needs Windows"));
+    }
     let start = Instant::now();
     let deadline = start + Duration::from_millis(r.timeout_ms);
     let first = if r.what == "screen_change" {
@@ -104,8 +126,10 @@ pub fn wait(r: WaitReq) -> Res<Value> {
     let (mut prev, mut changed, mut stable_since) = (first.clone(), false, Instant::now());
     loop {
         // the input desktop flips to Winlogon for UAC and the lock screen; follow it
+        #[cfg(windows)]
         let _ = desktop::attach_input();
         let found = match r.what.as_str() {
+            #[cfg(windows)]
             "uac" => uac::pending().map(|_| None),
             "window" => window::list().into_iter().find(|w| r.matches(w)).map(Some),
             "foreground" => window::list()

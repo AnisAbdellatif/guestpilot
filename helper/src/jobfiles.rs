@@ -11,7 +11,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::api::{fail, Res};
 use crate::joblog::{self, LOG_CAP};
 
+#[cfg(windows)]
 pub const DIR: &str = r"C:\ProgramData\utm-mcp\jobs";
+#[cfg(target_os = "linux")]
+pub const DIR: &str = "/var/lib/utm-mcp/jobs";
+
+/// Job files are private to the helper's user (root on Linux).
+fn private(o: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(target_os = "linux")]
+    std::os::unix::fs::OpenOptionsExt::mode(o, 0o600);
+    o
+}
 const KEEP: Duration = Duration::from_secs(7 * 86_400);
 pub fn path(id: &str, ext: &str) -> PathBuf {
     PathBuf::from(DIR).join(format!("{id}.{ext}"))
@@ -53,9 +63,7 @@ pub fn pump(mut pipe: File, log: Arc<Log>, done: Arc<AtomicBool>) {
 
 /// Writes the exit file unless one exists (the first writer wins); true if this call wrote it.
 pub fn write_exit(id: &str, code: i32) -> bool {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    private(OpenOptions::new().write(true).create_new(true))
         .open(path(id, "exit"))
         .and_then(|mut f| write!(f, "{code}"))
         .is_ok()
@@ -94,11 +102,7 @@ pub fn new_log() -> Res<(String, File)> {
     for _ in 0..8 {
         let rnd = (RandomState::new().hash_one(now_secs()) & 0xffff) as u16;
         let id = joblog::make_id(now_secs(), rnd);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path(&id, "log"))
-        {
+        match private(OpenOptions::new().write(true).create_new(true)).open(path(&id, "log")) {
             Ok(f) => return Ok((id, f)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(fail(format!("cannot create the job log: {e}"))),

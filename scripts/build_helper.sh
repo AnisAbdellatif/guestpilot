@@ -14,4 +14,9 @@ for pair in aarch64:arm64 x86_64:x64; do
   cargo xwin build --release --target "$arch-pc-windows-msvc"
   cp "target/$arch-pc-windows-msvc/release/utm-helper.exe" "../src/utm_mcp/bin/utm-helper-$name.exe"
 done
+# Linux guests: static musl, linked with rust-lld (no cross gcc needed)
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  cargo build --release --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl
+cp target/aarch64-unknown-linux-musl/release/utm-helper ../src/utm_mcp/bin/utm-helper-linux-arm64
+cp target/x86_64-unknown-linux-musl/release/utm-helper ../src/utm_mcp/bin/utm-helper-linux-x64
 ls -l ../src/utm_mcp/bin

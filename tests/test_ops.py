@@ -274,10 +274,27 @@ def test_ready_reports_a_missing_helper(monkeypatch):
     assert not r["ready"] and r["agent"] and r["missing"] == ["helper"]
 
 
-def test_ready_on_linux_needs_only_the_agent(monkeypatch):
-    ready_world(monkeypatch, agent=[["10.0.0.2"]], info=[RuntimeError("must not be asked")], windows=False)
+def test_ready_on_linux_without_the_helper_needs_only_the_agent(monkeypatch):
+    ready_world(monkeypatch, agent=[["10.0.0.2"]], info=[guest.HelperError("helper not installed: call vm_helper_install")], windows=False)
     r = asyncio.run(ops.vm_ready("vm"))
     assert r["ready"] and r["helper"] is False and "missing" not in r
+
+
+def test_ready_on_linux_with_the_helper_needs_user_and_active_session_but_no_desktop(monkeypatch):
+    locked = {"user": "xubuntu", "session": "locked", "desktop": None}
+    active = {"user": "xubuntu", "session": "active", "desktop": None}
+    ready_world(monkeypatch, agent=[["10.0.0.2"]], info=[locked, active], windows=False)
+    r = asyncio.run(ops.vm_ready("vm", timeout=60))
+    assert r["ready"] and r["helper"] and r["user"] == "xubuntu" and r["waited_s"] == 3.0
+    ready_world(monkeypatch, agent=[["10.0.0.2"]], info=[{"user": "", "session": "none", "desktop": None}], windows=False)
+    r = asyncio.run(ops.vm_ready("vm", timeout=3))
+    assert not r["ready"] and r["missing"] == ["user (is None)", "session (is 'none')"]
+
+
+def test_ready_on_linux_with_a_stopped_helper_is_not_ready(monkeypatch):
+    ready_world(monkeypatch, agent=[["10.0.0.2"]], info=[guest.HelperError("helper not running: call vm_helper_install")], windows=False)
+    r = asyncio.run(ops.vm_ready("vm", timeout=3))
+    assert not r["ready"] and r["missing"] == ["helper"]
 
 
 def test_ready_without_need_helper_skips_the_helper(monkeypatch):

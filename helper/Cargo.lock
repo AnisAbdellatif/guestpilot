@@ -69,9 +69,10 @@ dependencies = [
 
 [[package]]
 name = "desktop-kit"
-version = "0.2.0"
-source = "git+https://github.com/AnisAbdellatif/desktop-kit?tag=v0.2.0#ea68f8f490bcb1c11582d504b358feffad1048fa"
+version = "0.3.0"
+source = "git+https://github.com/AnisAbdellatif/desktop-kit?tag=v0.3.0#951f94ab042b6447ab7ce0e3feee5552d276c9ed"
 dependencies = [
+ "libc",
  "png",
  "serde",
  "windows",
@@ -457,7 +458,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "utm-helper"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arboard",
  "desktop-kit",

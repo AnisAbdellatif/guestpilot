@@ -5,6 +5,7 @@ use desktop_kit::Error;
 
 use crate::api::{bad, ApiErr, Res};
 
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Windows-only UI endpoint
 pub enum UiAct {
     Invoke,
     SetValue(String),
@@ -16,6 +17,7 @@ pub enum UiAct {
 }
 
 /// Validates `/ui/act`'s action before any element is looked up.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Windows-only UI endpoint
 pub fn ui_act(action: &str, value: Option<&str>) -> Res<UiAct> {
     Ok(match action {
         "invoke" => UiAct::Invoke,
@@ -34,6 +36,7 @@ pub fn ui_act(action: &str, value: Option<&str>) -> Res<UiAct> {
 }
 
 /// `/uac`'s action: None = inspect, Some(true) = allow, Some(false) = deny.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Windows-only UI endpoint
 pub fn uac_action(action: &str) -> Res<Option<bool>> {
     match action {
         "inspect" => Ok(None),
@@ -63,6 +66,7 @@ pub fn spawn_err(e: Error) -> ApiErr {
 }
 
 /// `/uac` allow/deny: a credentials prompt (non-admin user) can't be answered.
+#[cfg_attr(target_os = "linux", allow(dead_code))] // Windows-only UI endpoint
 pub fn uac_answer_err(e: Error) -> ApiErr {
     match e {
         Error::Unsupported(m) => ApiErr::msg(409, m),

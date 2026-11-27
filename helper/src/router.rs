@@ -4,14 +4,19 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 use tiny_http::{Method, Request};
+#[cfg(windows)]
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 use crate::api::{self, ApiErr, Reply, Res};
-use crate::{clip, close, info, job, ps, run, shot, uac, ui, wait, wins};
+use crate::{clip, close, info, job, ps, run, shot, wait, wins};
+#[cfg(windows)]
+use crate::{uac, ui};
 
 /// COM stays initialized for the lifetime of a request thread (UI Automation needs it).
+#[cfg(windows)]
 pub struct Com;
 
+#[cfg(windows)]
 impl Com {
     pub fn init() -> Com {
         unsafe {
@@ -21,6 +26,7 @@ impl Com {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Com {
     fn drop(&mut self) {
         unsafe { CoUninitialize() }
@@ -43,8 +49,15 @@ pub fn route(req: &mut Request) -> Res<Reply> {
         (Method::Put, "/clipboard") => json(clip::set(api::body(req)?)),
         (Method::Post, "/run") => json(run::run(api::body(req)?)),
         (Method::Post, "/window") => json(wins::act(api::body(req)?)),
+        #[cfg(not(windows))]
+        (Method::Post, "/ui/tree" | "/ui/act" | "/uac") => {
+            Err(ApiErr::msg(422, format!("{path} needs Windows")))
+        }
+        #[cfg(windows)]
         (Method::Post, "/ui/tree") => json(ui::tree(api::body(req)?)),
+        #[cfg(windows)]
         (Method::Post, "/ui/act") => json(ui::act(api::body(req)?)),
+        #[cfg(windows)]
         (Method::Post, "/uac") => json(uac::uac(api::body(req)?)),
         (Method::Post, "/wait") => json(wait::wait(api::body(req)?)),
         (Method::Get, "/ps") => json(ps::get(&query)),

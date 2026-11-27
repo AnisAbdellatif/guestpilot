@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use desktop_kit::session;
 use desktop_kit::system::spawn::{self, Spawn};
 use desktop_kit::system::token::{self, Who};
@@ -87,8 +88,11 @@ pub fn run(r: RunReq) -> Res<Value> {
     if r.argv.is_empty() {
         return Err(bad("argv must name an executable"));
     }
+    #[cfg(windows)]
     let tok = token::for_session(who(&r.who)?, session::current_session_id())
         .map_err(check::token_err)?;
+    #[cfg(target_os = "linux")]
+    let tok = token::for_session(who(&r.who)?).map_err(check::token_err)?;
     let mut child = spawn::spawn(Spawn {
         token: &tok,
         argv: &r.argv,

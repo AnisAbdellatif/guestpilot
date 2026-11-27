@@ -12,25 +12,26 @@ mcp = MCPServer(
     "utm",
     instructions=(
         "Drive UTM virtual machines on this Mac. vm_exec runs commands through the guest agent "
-        "(as SYSTEM/root, no desktop): use it for shell work. On Windows guests run vm_helper_install "
-        "once: it puts a helper, running as SYSTEM inside the logged-in user's session, in the guest. "
+        "(as SYSTEM/root, no desktop): use it for shell work. On Windows and Linux (X11) guests run "
+        "vm_helper_install once: it puts a helper in the guest (SYSTEM inside the logged-in user's "
+        "session on Windows; root with the user's desktop env on Linux). "
         "Then prefer, over keystrokes and pixel clicks: vm_run_user (start GUI apps; as_=\"admin\" "
         "starts them elevated with no prompt), vm_windows / vm_window, vm_ui_tree and vm_ui_act "
-        "(read and drive controls by name through UI Automation, elevated windows included), "
-        "vm_wait (instead of sleeping; for_=\"uac\" waits for a UAC prompt), vm_uac (inspect / allow "
+        "(Windows only: read and drive controls by name through UI Automation, elevated windows included), "
+        "vm_wait (instead of sleeping; for_=\"uac\" waits for a UAC prompt, Windows only), vm_uac (Windows only: inspect / allow "
         "/ deny a UAC prompt; to test the real flow start the program with Start-Process -Verb RunAs "
         "as the user, then vm_uac), vm_clipboard / vm_paste, and vm_screenshot (hwnd= for one window, "
         "max_width= to shrink; it also shows the lock screen). For raw input use vm_key / vm_type / vm_click with coordinates from the latest "
         "full-screen screenshot; those need QMP, enabled once per VM with vm_enable_qmp. vm_type "
         "follows the guest's keyboard layout; for long or non-typable text use vm_paste. "
         "Operating the guest: vm_ready after vm_start, a reboot or a QMP change (waits for the agent, "
-        "and on Windows for a logged-in, unlocked desktop and the helper). For anything slower than a "
+        "and with the helper installed for a logged-in, active session). For anything slower than a "
         "minute (builds, installers, servers) use vm_job_start and follow it with vm_job_log "
         "(wait=N, pass next_offset back) instead of a long vm_exec timeout; vm_jobs lists them, "
         "vm_job_stop kills one. vm_ps / vm_kill list and kill processes; vm_events reads Windows event "
         "logs and vm_tail the end of a text file (agent only, no helper). To close a window use "
         "vm_close, not vm_window close plus clicking the save prompt yourself: it answers the prompt "
-        "(\"Don't save\" by default) and kills what stays open."
+        "(\"Don't save\" by default; Windows) and kills what stays open."
     ),
 )
 
@@ -119,7 +120,7 @@ async def vm_pull(vm: str, guest_path: str, local_path: str) -> str:
 @mcp.tool()
 async def vm_screenshot(vm: str, hwnd: int | None = None, max_width: int | None = None) -> Image | list:
     """The guest's screen as a PNG at native resolution; vm_click coordinates refer to a full-screen
-    shot. On Windows guests with the helper (vm_helper_install) it needs no QMP and takes hwnd (one
+    shot. On guests with the helper (vm_helper_install; Windows, Linux X11) it needs no QMP and takes hwnd (one
     window, from vm_windows) and max_width (downscale to save tokens; a text note then gives the
     origin and scale to map image pixels back to screen pixels). Without the helper: QMP, full screen."""
     vm_id = (await _run(utm.find, vm)).id
@@ -172,7 +173,7 @@ async def vm_layout(vm: str) -> str:
 @mcp.tool()
 async def vm_paste(vm: str, text: str) -> str:
     """Puts text (any Unicode, any length) on the logged-in user's clipboard and presses Ctrl+V
-    in the focused window. Windows guests, needs vm_helper_install once."""
+    in the focused window. Windows and Linux (X11) guests, needs vm_helper_install once."""
     v = await _run(utm.find, vm)
     await _run(guest.set_clipboard, v.id, text)
     layout, _ = await _run(guest.layout, v.id)
@@ -183,7 +184,7 @@ async def vm_paste(vm: str, text: str) -> str:
 @mcp.tool()
 async def vm_clipboard(vm: str, text: str | None = None) -> str:
     """Reads the logged-in user's clipboard, or sets it when text is given (no paste).
-    Windows guests, needs vm_helper_install once."""
+    Windows and Linux (X11) guests, needs vm_helper_install once."""
     vm_id = (await _run(utm.find, vm)).id
     if text is None:
         return await _run(guest.get_clipboard, vm_id)
@@ -193,9 +194,10 @@ async def vm_clipboard(vm: str, text: str | None = None) -> str:
 
 @mcp.tool()
 async def vm_helper_install(vm: str) -> str:
-    """Installs (or updates) and starts the helper, utm-helper.exe, in the Windows guest: a SYSTEM
-    scheduled task (at boot) that keeps a SYSTEM process in the logged-in user's session, serving
-    HTTP on the VM network behind a random token. It powers vm_run_user, vm_windows, vm_window,
+    """Installs (or updates) and starts the helper in a Windows or Linux guest. Windows: a SYSTEM
+    scheduled task (at boot) that keeps a SYSTEM process in the logged-in user's session. Linux: the
+    systemd unit utm-mcp-helper (root, X11 session env). It serves HTTP on the VM network behind a
+    random token. It powers vm_run_user, vm_windows, vm_window,
     vm_ui_tree, vm_ui_act, vm_wait, vm_info, vm_uac, vm_clipboard/vm_paste, helper screenshots and
     the live keyboard layout for vm_type."""
     return await _run(guest.install_helper, (await _run(utm.find, vm)).id)

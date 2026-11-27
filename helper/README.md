@@ -111,6 +111,21 @@ to return to `Default`.
 To unlock with `/ui/act`: invoke the `Lock Screen` pane (`id=InvokableLockContentControl`),
 `set_value` the `Password` edit (`id=PasswordField_2`), invoke `SubmitButton`.
 
+## Linux guests
+
+Same binary layout and API, one static musl binary per arch (`utm-helper-linux-{arm64,x64}`).
+
+- `--supervise`: root, systemd unit `utm-mcp-helper` (`Restart=always`), no listener, no mutex. Every 2 s it
+  reads `session::graphical()` (active local x11/wayland login); a changed session id restarts the
+  `--session` child, which runs as root with an `env_clear()`ed environment holding only the session's
+  `DISPLAY XAUTHORITY XDG_SESSION_TYPE WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS` plus `PATH`.
+  With no graphical login a child still runs. Same quick-death back-off as Windows.
+- Files under `/var/lib/utm-mcp` (0700 root): `utm-helper`, `token`, `jobs/`.
+- `/ui/tree`, `/ui/act`, `/uac` answer 422 `<path> needs Windows`.
+- `/info` adds `os` (`windows`/`linux`); on Linux `session` is `active`/`locked`/`none`, `desktop` is `x11`/`wayland`/null, no `hkl`.
+- `/close` sends the close request and never answers save prompts (`discard` has no effect).
+- Windows list and screenshots work on X11 only.
+
 ## Security
 
 - Token: 32 random bytes as hex, written at install to `C:\ProgramData\utm-mcp\token`. The helper
@@ -125,7 +140,9 @@ To unlock with `/ui/act`: invoke the `Lock Screen` pane (`id=InvokableLockConten
 
 - `scripts/build_helper.sh` (repo root) cross-builds both architectures from macOS (`cargo-xwin`, the
   two `*-pc-windows-msvc` rustup targets, brew `llvm` and `lld`) into `src/utm_mcp/bin/`.
-- Off Windows `main` prints "Windows only"; only `api`, `auth`, `check`, `closebtn`, `joblog` and `ps` compile there, so
+- `scripts/build_helper.sh` also builds `aarch64-` and `x86_64-unknown-linux-musl` (linker `rust-lld`).
+  Check: `cargo clippy --target aarch64-unknown-linux-musl -- -D warnings`.
+- Off Windows and Linux `main` prints "Windows only"; only `api`, `auth`, `check`, `closebtn`, `joblog` and `ps` compile there, so
   `cargo test` runs their unit tests on the Mac.
 - `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`, and
   `cargo xwin clippy --target aarch64-pc-windows-msvc -- -D warnings` (also `x86_64-…`).

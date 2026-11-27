@@ -70,6 +70,20 @@ guest agent or QEMU monitor.
   - Screenshots use GDI, so they need no QMP and no Full Disk Access.
   - Build both architectures from macOS with `scripts/build_helper.sh` (needs `cargo-xwin`, the
     two `*-pc-windows-msvc` rustup targets, brew `llvm` and `lld`).
+- **The Linux helper** is the same binary and HTTP API, built static (musl) as
+  `utm-helper-linux-{arm64,x64}`. `vm_helper_install` pushes it to `/var/lib/utm-mcp/` (0700 root),
+  generates the token inside the guest (it never appears on a command line) and enables the systemd
+  unit `utm-mcp-helper` (root, `Restart=always`), whose `--supervise` process keeps a `--session`
+  child with the graphical session's `DISPLAY`/`XAUTHORITY`. Targets X11 (tested on Xubuntu/XFCE).
+  - Works: `vm_run_user` (`as_`: `user` = the session user with their desktop env, `admin` = root
+    with that env, `system` = root without a desktop), jobs, `vm_ps`/`vm_kill`, `vm_clipboard`/`vm_paste`,
+    `vm_info`, `vm_wait` (except `for_="uac"`), and on X11 `vm_screenshot` (incl. `hwnd`),
+    `vm_windows`, `vm_window`.
+  - `vm_close` has no save-prompt answering (`dialogs` is always `[]`; leftovers go to `left` or are
+    killed). `vm_ui_tree`, `vm_ui_act`, `vm_uac` are Windows only (HTTP 422). On Wayland screenshots
+    and windows are unsupported (screenshots fall back to QMP).
+  - `vm_ready` on Linux: agent only until the helper is installed, then it also needs a logged-in,
+    active (unlocked) session.
 
 The QMP and QEMUHelper-container findings come from
 [vintage-utm-mcp](https://github.com/cesarse/vintage-utm-mcp).
@@ -130,7 +144,7 @@ claude mcp add --scope user utm -- uv --directory ~/dev/utm-mcp run utm-mcp
 
 Then, once per VM: stop it, call `vm_enable_qmp`, and start it again.
 
-For Windows guests, build the helper once (needs Rust and
+For Windows and Linux guests, build the helper once (needs Rust and
 [cargo-xwin](https://github.com/rust-cross/cargo-xwin); it depends on
 [desktop-kit](https://github.com/AnisAbdellatif/desktop-kit)): `scripts/build_helper.sh`, then
 call `vm_helper_install`.
@@ -142,13 +156,15 @@ prompts, and so can anyone holding its token. The token is random per install, r
 SYSTEM and Administrators (`C:\ProgramData\utm-mcp`), and the firewall rule admits only the local
 subnet (UTM's VM network). Use it on test VMs you control. Credential prompts (UAC asking for a
 password) can only be denied; a password is never typed.
+On Linux the helper runs as **root** with the token in `/var/lib/utm-mcp/token` (0600, root only);
+it opens no firewall rule, so a guest firewall must admit port 47123 from the VM subnet.
 
 ## Develop
 
 ```sh
 uv run pytest
 (cd helper && cargo test)   # pure parts run on the Mac
-scripts/build_helper.sh     # cross-builds src/utm_mcp/bin/utm-helper-{arm64,x64}.exe
+scripts/build_helper.sh     # cross-builds src/utm_mcp/bin/utm-helper-{arm64,x64}.exe and utm-helper-linux-{arm64,x64}
 ```
 
 

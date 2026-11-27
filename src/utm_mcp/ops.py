@@ -1,6 +1,6 @@
 """MCP tools for operating a guest: jobs, readiness, processes, event logs, log tails, closing windows.
 
-Jobs, processes and closing need the in-guest helper (Windows, vm_helper_install); vm_ready,
+Jobs, processes and closing need the in-guest helper (Windows or Linux, vm_helper_install); vm_ready,
 vm_events and vm_tail need only the guest agent. Plain async functions; server.py registers them.
 """
 
@@ -54,8 +54,8 @@ async def vm_job_start(vm: str, argv: list[str], as_: str = "user", cwd: str | N
     """Starts a long-running program in the guest that outlives this call (a build, an installer, a
     server) and returns {id, pid}. Output (stdout and stderr, interleaved) is kept in a log you read
     with vm_job_log. Use jobs, not vm_exec with a long timeout, for anything that takes more than
-    a minute. argv[0] is the executable, no shell: ["cmd.exe", "/c", "..."] for shell syntax. as_:
-    user (default), admin or system, as for vm_run_user. Windows guests, needs the helper."""
+    a minute. argv[0] is the executable, no shell: ["cmd.exe", "/c", "..."] or ["/bin/sh", "-c", "..."] for shell
+    syntax. as_: user (default), admin or system, as for vm_run_user. Needs the helper (Windows, Linux)."""
     body = {"argv": argv, "as": as_, "show": show, "cwd": cwd}
     return await _call(vm, "POST", "/job/start", {k: v for k, v in body.items() if v is not None})
 
@@ -87,14 +87,16 @@ async def vm_jobs(vm: str) -> str:
 
 
 async def vm_ready(vm: str, timeout: int = 180, need_helper: bool = True) -> dict:
-    """Waits until the VM can be driven: the guest agent answers and, on Windows with need_helper,
-    the helper reports a logged-in user, an active session and the Default desktop (not locked, not
-    on the lock screen or a UAC prompt). Use it after vm_start, a reboot or a QMP change. Returns
+    """Waits until the VM can be driven: the guest agent answers and, with need_helper, the helper
+    reports a logged-in user and an active session; on Windows also the Default desktop (not on the
+    lock screen or a UAC prompt). Use it after vm_start, a reboot or a QMP change. Returns
     {ready, agent, helper, user, session, desktop, waited_s}; on timeout ready is false and
-    `missing` says what never came up (no exception). Linux guests: only the agent counts."""
+    `missing` says what never came up (no exception). Linux guests where the helper isn't
+    installed: only the agent counts."""
     start, windows = _now(), None
     out = {"ready": False, "agent": False, "helper": False, "user": None, "session": None, "desktop": None}
     while True:
+        bare = False  # Linux guest without the helper installed: the agent alone counts
         try:
             out["agent"] = bool(await asyncio.to_thread(utm.ips, vm))
         except utm.UtmError:
@@ -102,45 +104,46 @@ async def vm_ready(vm: str, timeout: int = 180, need_helper: bool = True) -> dic
         if out["agent"] and need_helper:
             if windows is None:
                 windows = await asyncio.to_thread(guest.is_windows, vm)
-            if windows:
-                try:
-                    info = await _call(vm, "GET", "/info", timeout=3)
-                    out.update(helper=True, user=info.get("user") or None, session=info.get("session"), desktop=info.get("desktop"))
-                except utm.UtmError:
-                    out["helper"] = False
-        needs = bool(windows) and need_helper
-        out["ready"] = out["agent"] and (not needs or (out["helper"] and bool(out["user"]) and out["session"] == "active" and out["desktop"] == "Default"))
+            try:
+                info = await _call(vm, "GET", "/info", timeout=3)
+                out.update(helper=True, user=info.get("user") or None, session=info.get("session"), desktop=info.get("desktop"))
+            except utm.UtmError as e:
+                out["helper"] = False
+                bare = not windows and "not installed" in str(e)
+        needs = need_helper and not bare
+        out["ready"] = out["agent"] and (not needs or (out["helper"] and bool(out["user"]) and out["session"] == "active" and (not windows or out["desktop"] == "Default")))
         if out["ready"] or _now() - start >= timeout:
             break
         await asyncio.sleep(3)
     out["waited_s"] = round(_now() - start, 1)
     if not out["ready"]:
-        out["missing"] = _missing(out, bool(windows) and need_helper)
+        out["missing"] = _missing(out, need_helper, bool(windows))
     return out
 
 
-def _missing(s: dict, needs_helper: bool) -> list[str]:
+def _missing(s: dict, needs_helper: bool, windows: bool = True) -> list[str]:
     if not s["agent"]:
         return ["guest agent"]
     if not needs_helper:
         return []
     if not s["helper"]:
         return ["helper"]
-    return [f"{k} (is {s[k]!r})" for k, ok in (("user", bool(s["user"])), ("session", s["session"] == "active"), ("desktop", s["desktop"] == "Default")) if not ok]
+    checks = (("user", bool(s["user"])), ("session", s["session"] == "active"), ("desktop", s["desktop"] == "Default"))
+    return [f"{k} (is {s[k]!r})" for k, ok in checks[: 3 if windows else 2] if not ok]
 
 
 async def vm_ps(vm: str, name: str | None = None, user: str | None = None, sample_ms: int = 0) -> str:
     """Lists guest processes, biggest memory first, as compact JSON: pid, ppid, name, cmdline,
     session, user, cpu_s (CPU seconds so far), memory_mb, started (unix seconds); unreadable fields
     are left out. name / user: case-insensitive substrings. sample_ms (0-5000) measures twice
-    that far apart and adds cpu_percent (share of all CPUs). Windows guests, needs the helper."""
+    that far apart and adds cpu_percent (share of all CPUs). Needs the helper (Windows, Linux)."""
     query = {k: v for k, v in (("name", name), ("user", user), ("sample_ms", sample_ms or None)) if v is not None}
     return _compact(await _call(vm, "GET", "/ps" + ("?" + urllib.parse.urlencode(query) if query else ""), timeout=sample_ms / 1000 + 60))
 
 
 async def vm_kill(vm: str, pid: int, tree: bool = False) -> dict:
     """Kills a guest process (tree=True: its children too, children first). 404 if it is gone; the
-    helper refuses pid 0 and 4, itself and its supervisor. Windows guests, needs the helper."""
+    helper refuses pid 0 and 4, itself and its supervisor. Needs the helper (Windows, Linux)."""
     return await _call(vm, "POST", "/ps/kill", {"pid": pid, "tree": tree})
 
 
@@ -221,7 +224,8 @@ async def vm_close(
     reports the prompt and leaves it open. After the timeout, kill=True ends the process of
     windows still open. Returns {closed: [hwnd], dialogs: [{hwnd, title, clicked}], killed: [pid],
     left: [hwnd]}. Note: killing an app skips its own cleanup, e.g. Notepad restores killed tabs.
-    Windows guests, needs the helper."""
+    Needs the helper. Linux (X11): sends a close request, waits `timeout`, then kills if kill=True;
+    save prompts are not answered (dialogs is always [], leftover windows go to left)."""
     body = {"hwnd": hwnd, "pid": pid, "process": process, "discard": discard, "timeout_ms": timeout * 1000, "kill": kill}
     return await _call(vm, "POST", "/close", {k: v for k, v in body.items() if v is not None}, timeout + 30)
 

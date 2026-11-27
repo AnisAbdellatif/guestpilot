@@ -1,4 +1,4 @@
-"""MCP tools backed by the in-guest helper (Windows): run programs, windows, UI Automation, waits, UAC.
+"""MCP tools backed by the in-guest helper (Windows and Linux X11): run programs, windows, UI Automation, waits, UAC.
 
 Plain async functions; server.py registers them. They work without QMP but need
 vm_helper_install once per VM.
@@ -29,10 +29,12 @@ async def vm_run_user(
     it to open GUI apps: argv ["notepad.exe"], wait=False. With wait=True returns pid, exit_code,
     stdout, stderr, timed_out (a program that outlives `timeout` seconds keeps running); with
     wait=False only the pid. show=False hides the console window. argv[0] is the executable, no
-    shell: use ["cmd.exe", "/c", "..."] for shell syntax.
-    as_ picks the identity: "user" (default) the logged-in user, normal rights; "admin" the same
-    user elevated (no UAC prompt appears; fails with 403 if they are not an administrator);
-    "system" NT AUTHORITY\\SYSTEM. Admin apps can be driven by vm_window / vm_ui_act too."""
+    shell: use ["cmd.exe", "/c", "..."] (Windows) or ["/bin/sh", "-c", "..."] for shell syntax.
+    as_ picks the identity. Windows: "user" (default) the logged-in user, normal rights; "admin" the
+    same user elevated (no UAC prompt appears; 403 if they are not an administrator); "system"
+    NT AUTHORITY\\SYSTEM. Linux: "user" the session user with their desktop env; "admin" root with
+    that desktop env (HOME=/root); "system" root without a desktop. Linux needs a graphical
+    session for user/admin; show is ignored."""
     body = {"argv": argv, "wait": wait, "timeout_ms": timeout * 1000, "show": show, "as": as_}
     return await _call(vm, "POST", "/run", body, timeout + 30)
 
@@ -40,14 +42,15 @@ async def vm_run_user(
 async def vm_windows(vm: str) -> str:
     """Lists the visible top-level windows, front first: hwnd, title, class, pid, process, x, y,
     width, height, focused, minimized, maximized (physical screen pixels). Use the hwnd with
-    vm_window, vm_ui_tree, vm_ui_act and vm_screenshot."""
+    vm_window, vm_ui_tree, vm_ui_act and vm_screenshot. Linux: X11 only (hwnd = X window id);
+    Wayland returns an error."""
     return _compact(await _call(vm, "GET", "/windows"))
 
 
 async def vm_window(vm: str, hwnd: int, action: str) -> dict:
     """Acts on a window from vm_windows. action: focus (restores it first, then brings it to the
     front; ok=false if Windows refuses), minimize, maximize, restore, close (polite WM_CLOSE: an
-    app may ask to save first)."""
+    app may ask to save first). Linux: X11 only, via the window manager."""
     return await _call(vm, "POST", "/window", {"hwnd": hwnd, "action": action})
 
 
@@ -55,7 +58,8 @@ async def vm_ui_tree(vm: str, hwnd: int | None = None, max_depth: int = 8, max_n
     """The UI Automation tree of a window (default: the foreground one) as compact JSON: role,
     name, id (AutomationId), class, x, y, width, height, enabled, focused, offscreen, value,
     children. Empty fields are left out; truncated=true at the root means max_nodes was hit.
-    Read controls and their text exactly this way instead of screenshots when possible."""
+    Read controls and their text exactly this way instead of screenshots when possible.
+    Windows only."""
     body = {"hwnd": hwnd, "max_depth": max_depth, "max_nodes": max_nodes}
     return _compact(await _call(vm, "POST", "/ui/tree", {k: v for k, v in body.items() if v is not None}, 120))
 
@@ -74,7 +78,7 @@ async def vm_ui_act(
     case-insensitive), role (e.g. Button, Edit) and id (AutomationId) match the given ones, and
     acts on it through UI Automation, with no coordinates. action: invoke (click a button or
     menu item), set_value (needs value; text boxes), toggle, select, expand, collapse, focus.
-    If nothing matches, the error lists candidate elements."""
+    If nothing matches, the error lists candidate elements. Windows only."""
     body = dict(action=action, name=name, role=role, id=id, nth=nth, value=value, hwnd=hwnd)
     return await _call(vm, "POST", "/ui/act", {k: v for k, v in body.items() if v is not None}, 120)
 
@@ -90,16 +94,17 @@ async def vm_wait(
     """Waits (polling every 200 ms) instead of sleeping. for_: window (a visible window whose
     title contains `title` and/or whose process is `process`, e.g. "notepad.exe" appears),
     window_gone, foreground (that window is in front), process_exit (needs pid), screen_change
-    (the screen changed, then stayed still), uac (a UAC consent prompt is showing). Returns ok, waited_ms and the window if any;
-    ok=false on timeout."""
+    (the screen changed, then stayed still), uac (a UAC consent prompt is showing; Windows only).
+    Returns ok, waited_ms and the window if any; ok=false on timeout."""
     body = {"for": for_, "title": title, "process": process, "pid": pid, "timeout_ms": timeout * 1000}
     return await _call(vm, "POST", "/wait", {k: v for k, v in body.items() if v is not None}, timeout + 30)
 
 
 async def vm_info(vm: str) -> dict:
-    """The helper's view of the desktop: user, session (active / locked / uac), desktop (Default,
-    or Winlogon for the lock screen and UAC), screens (x, y, width, height, primary,
-    scale_percent), virtual screen, keyboard layout hkl, foreground window."""
+    """The helper's view of the desktop: os, user, session (active / locked / uac on Windows; active /
+    locked / none on Linux), desktop (Windows: Default, or Winlogon for the lock screen and UAC;
+    Linux: x11 / wayland), screens (x, y, width, height, primary, scale_percent), virtual screen,
+    keyboard layout hkl (Windows), foreground window."""
     return await _call(vm, "GET", "/info")
 
 
@@ -107,7 +112,7 @@ _UAC_KEYS = {"allow": ["left", "ret"], "deny": ["esc"]}  # "No" has the initial 
 
 
 async def vm_uac(vm: str, action: str = "inspect", timeout: int = 10) -> list | dict:
-    """Answers a UAC consent prompt (the secure desktop that screenshots and ordinary windows
+    """Windows only. Answers a UAC consent prompt (the secure desktop that screenshots and ordinary windows
     can't reach). Waits up to `timeout` seconds for one. inspect: the dialog's program, publisher,
     file, prompt_kind (consent / credentials), buttons and every text, plus a screenshot of it.
     allow / deny: clicks Yes / No and waits for the desktop to come back. Credential prompts (a

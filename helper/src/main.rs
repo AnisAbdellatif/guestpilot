@@ -1,10 +1,10 @@
-//! utm-helper: in-guest helper for Windows. See README.md.
-//! `--supervise` (SYSTEM service, session 0) keeps a `--session` child (SYSTEM, user's session)
-//! alive; the child serves HTTP. Windows only; elsewhere the crate builds just so the pure
-//! modules can be tested.
+//! utm-helper: in-guest helper for Windows and Linux. See README.md.
+//! `--supervise` (SYSTEM service / root systemd unit) keeps a `--session` child (SYSTEM in the
+//! user's session / root with the session's display env) alive; the child serves HTTP. On other
+//! hosts the crate builds just so the pure modules can be tested.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
-#![cfg_attr(not(windows), allow(dead_code))]
+#![cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 
 mod api;
 mod auth;
@@ -13,47 +13,47 @@ mod closebtn;
 mod joblog;
 mod ps;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod clip;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod close;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod info;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod job;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod jobfiles;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod router;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod run;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod server;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod shot;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod supervise;
 #[cfg(windows)]
 mod uac;
 #[cfg(windows)]
 mod ui;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod wait;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod wins;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() {
-    println!("Windows only");
+    println!("Windows and Linux only");
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("--supervise") => supervise::run(),
         Some("--session") => server::run(),
         _ => {
-            eprintln!("usage: utm-helper.exe --supervise | --session");
+            eprintln!("usage: utm-helper --supervise | --session");
             std::process::exit(2);
         }
     }

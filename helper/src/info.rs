@@ -1,9 +1,40 @@
 //! GET /info: user, session state, displays (physical pixels), keyboard layout, foreground window.
 
+#[cfg(windows)]
 use desktop_kit::system::{desktop, token, uac};
-use desktop_kit::{capture, display, keyboard, session, window};
+use desktop_kit::{capture, display, window};
+#[cfg(windows)]
+use desktop_kit::{keyboard, session};
 use serde_json::{json, Value};
 
+#[cfg(target_os = "linux")]
+pub fn get() -> Value {
+    let g = desktop_kit::session::graphical();
+    let foreground =
+        window::foreground().map(|w| json!({ "hwnd": w.hwnd, "title": w.title, "pid": w.pid }));
+    let screens: Vec<Value> = display::list(100)
+        .iter()
+        .map(|d| {
+            json!({
+                "x": d.x, "y": d.y, "width": d.width, "height": d.height,
+                "primary": d.primary, "scale_percent": d.scale,
+            })
+        })
+        .collect();
+    let v = capture::virtual_screen();
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": "linux",
+        "user": g.as_ref().map(|g| g.user.as_str()).unwrap_or(""),
+        "session": match &g { None => "none", Some(g) if g.locked => "locked", _ => "active" },
+        "desktop": g.as_ref().map(|g| g.kind.as_str()),
+        "screens": screens,
+        "virtual": { "x": v.x, "y": v.y, "width": v.width, "height": v.height },
+        "foreground": foreground,
+    })
+}
+
+#[cfg(windows)]
 pub fn get() -> Value {
     let fg = window::foreground();
     let foreground = fg
@@ -26,6 +57,7 @@ pub fn get() -> Value {
     let user = token::session_user(session::current_session_id()).unwrap_or_default();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "os": "windows",
         "user": user,
         "session": uac::session_state(&desktop, uac::pending().is_some(), lock_app),
         "desktop": desktop,

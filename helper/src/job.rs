@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use desktop_kit::process::{self, ProcessInfo};
+#[cfg(windows)]
 use desktop_kit::session;
 use desktop_kit::system::spawn::{self, Spawn};
 use desktop_kit::system::token;
@@ -65,8 +66,11 @@ pub fn start(r: StartReq) -> Res<Value> {
     if r.argv.is_empty() {
         return Err(bad("argv must name an executable"));
     }
+    #[cfg(windows)]
     let tok = token::for_session(run::who(&r.who)?, session::current_session_id())
         .map_err(check::token_err)?;
+    #[cfg(target_os = "linux")]
+    let tok = token::for_session(run::who(&r.who)?).map_err(check::token_err)?;
     fs::create_dir_all(DIR).map_err(|e| fail(format!("cannot create the jobs folder: {e}")))?;
     prune();
     let (id, file) = new_log()?;

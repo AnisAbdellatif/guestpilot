@@ -1,4 +1,4 @@
-"""The in-guest helper (Windows) and the guest's keyboard layout.
+"""The in-guest helper (Windows and Linux) and the guest's keyboard layout.
 
 vm_exec runs as SYSTEM in session 0 on Windows: no desktop, no clipboard, no keyboard layout.
 `utm-helper.exe` (Rust, helper/) runs as SYSTEM *inside the logged-in user's session* (a SYSTEM
@@ -6,6 +6,9 @@ service, `--supervise`, keeps a `--session` child there) and serves HTTP on PORT
 client. Being SYSTEM on the input desktop, it also sees elevated windows and the UAC prompt.
 The token is generated at install and kept in C:\\ProgramData\\utm-mcp\\token, readable by
 SYSTEM and Administrators only. Without the helper, the layout comes from the user's registry.
+On Linux the same helper (static musl binary) runs as root from the systemd unit `utm-mcp-helper`
+(`--supervise` keeps a `--session` child in the graphical session); files live in /var/lib/utm-mcp
+(0700 root) and the token is generated inside the guest, so it never appears on a command line.
 """
 
 import json
@@ -22,6 +25,8 @@ PORT = 47123
 DIR = r"C:\ProgramData\utm-mcp"
 EXE = DIR + r"\utm-helper.exe"
 TASK = "utm-mcp-helper"
+LINUX_DIR = "/var/lib/utm-mcp"
+UNIT = "utm-mcp-helper"
 BIN = Path(__file__).parent / "bin"
 NOT_RUNNING = "helper not running: call vm_helper_install"
 
@@ -66,6 +71,29 @@ Register-ScheduledTask -Force -TaskName '{task}' -Action $act -Trigger (New-Sche
 Start-ScheduledTask -TaskName '{task}'
 """
 
+# Runs as root: stop any old helper, lock the folder down, make the token in the guest (never in argv).
+_LINUX_PREPARE = r"""
+systemctl stop {unit} 2>/dev/null; pkill -x utm-helper; sleep 0.5
+umask 077; mkdir -p {dir}/jobs && chmod 700 {dir} && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > {dir}/token && test -s {dir}/token && echo ok
+"""
+
+# Runs as root: the supervisor as a boot-time unit, started now.
+_LINUX_START = """
+chmod 700 {dir}/utm-helper && cat > /etc/systemd/system/{unit}.service <<'EOF' && systemctl daemon-reload && systemctl enable --now {unit} && echo ok
+[Unit]
+Description=utm-mcp helper
+After=systemd-logind.service
+
+[Service]
+ExecStart={dir}/utm-helper --supervise
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+"""
+
 _cache: dict[str, tuple[float, str, str]] = {}  # VM -> (time, layout, how it was found)
 CACHE_SECS = 60  # shortcut: a layout switch in the guest shows up within a minute; vm_layout refreshes
 _conn: dict[str, tuple[str, str]] = {}  # VM -> (guest IPv4, helper token)
@@ -95,7 +123,8 @@ class HelperError(utm.UtmError):
 
 
 def _connect(vm: str) -> tuple[str, str]:
-    r = utm.execute(vm, ["cmd.exe", "/c", "type", DIR + r"\token"], 15)
+    argv = ["cmd.exe", "/c", "type", DIR + r"\token"] if is_windows(vm) else ["cat", LINUX_DIR + "/token"]
+    r = utm.execute(vm, argv, 15)
     if r.exit_code != 0 or not r.stdout.strip():
         raise HelperError("helper not installed: call vm_helper_install")
     return transfer.guest_ipv4(vm), r.stdout.strip()
@@ -146,7 +175,42 @@ def call(vm: str, method: str, path: str, body: dict | None = None, query: dict 
     return call_with_headers(vm, method, path, body, query, timeout)[0]
 
 
+def _await_helper(vm: str, who: str) -> str:
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            info = call(vm, "GET", "/info", timeout=3)
+            return f"installed: helper {info['version']} as {who}, user {info['user'] or '(none)'}, session {info['session']}"
+        except utm.UtmError as e:
+            if time.monotonic() > deadline:
+                raise utm.UtmError(f"helper installed but did not answer on port {PORT}: {e}") from None
+            time.sleep(1)
+
+
+def _sh(vm: str, script: str, what: str) -> None:
+    r = utm.execute(vm, ["/bin/sh", "-c", script], 60)
+    if r.exit_code != 0 or r.stdout.strip() != "ok":
+        raise utm.UtmError(f"{what} failed (exit {r.exit_code}): {(r.stderr or r.stdout).strip()[:200]!r}")
+
+
+def _install_linux(vm: str) -> str:
+    machine = utm.execute(vm, ["uname", "-m"], 15).stdout.strip()
+    arch = {"aarch64": "arm64", "x86_64": "x64"}.get(machine)
+    if arch is None:
+        raise utm.UtmError(f"unsupported guest architecture {machine!r}: aarch64 or x86_64 only")
+    exe = BIN / f"utm-helper-linux-{arch}"
+    if not exe.is_file():
+        raise utm.UtmError(f"{exe.name} is missing: run scripts/build_helper.sh")
+    _conn.pop(vm, None)
+    _sh(vm, _LINUX_PREPARE.format(dir=LINUX_DIR, unit=UNIT), "preparing the guest")
+    transfer.transfer(vm, exe, LINUX_DIR + "/utm-helper", upload=False)
+    _sh(vm, _LINUX_START.format(dir=LINUX_DIR, unit=UNIT), "starting the helper")
+    return _await_helper(vm, "root")
+
+
 def install_helper(vm: str) -> str:
+    if not is_windows(vm):
+        return _install_linux(vm)
     # the guest agent may be an emulated x64 process, so the environment says AMD64 on ARM64: ask the CPU
     arch = "arm64" if _ps(vm, "(Get-CimInstance Win32_Processor).Architecture", 15) == "12" else "x64"
     exe = BIN / f"utm-helper-{arch}.exe"
@@ -158,15 +222,7 @@ def install_helper(vm: str) -> str:
         raise utm.UtmError(f"preparing the guest failed: {out[:200]!r}")
     transfer.transfer(vm, exe, EXE, upload=False)
     _ps(vm, _START.format(port=PORT, exe=EXE, task=TASK), 60)
-    deadline = time.monotonic() + 15
-    while True:
-        try:
-            info = call(vm, "GET", "/info", timeout=3)
-            return f"installed: helper {info['version']} as SYSTEM, user {info['user'] or '(none)'}, session {info['session']}"
-        except utm.UtmError as e:
-            if time.monotonic() > deadline:
-                raise utm.UtmError(f"helper installed but did not answer on port {PORT}: {e}") from None
-            time.sleep(1)
+    return _await_helper(vm, "SYSTEM")
 
 
 def set_clipboard(vm: str, text: str) -> None:
