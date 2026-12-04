@@ -10,7 +10,7 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 use crate::api::{self, ApiErr, Reply, Res};
 #[cfg(windows)]
 use crate::uac;
-use crate::{clip, close, info, input, job, ps, run, shot, ui, wait, wins};
+use crate::{clip, close, info, input, job, paste, ps, run, shot, ui, wait, wins};
 
 /// COM stays initialized for the lifetime of a request thread (UI Automation needs it).
 #[cfg(windows)]
@@ -48,6 +48,7 @@ pub fn route(req: &mut Request) -> Res<Reply> {
         (Method::Get, "/clipboard") => json(clip::get()),
         (Method::Put, "/clipboard") => json(clip::set(api::body(req)?)),
         (Method::Post, "/input") => json(input::input(api::body(req)?)),
+        (Method::Post, "/paste") => json(paste::paste(api::body(req)?)),
         (Method::Post, "/run") => json(run::run(api::body(req)?)),
         (Method::Post, "/window") => json(wins::act(api::body(req)?)),
         (Method::Post, "/ui/tree") => json(ui::tree(api::body(req)?)),

@@ -84,16 +84,14 @@ pub fn who(name: &str) -> Res<Who> {
     }
 }
 
-/// Keeps only session display/locale/identity vars and resets `PATH` for Linux `as=admin`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn admin_env(mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+/// Keeps only validated session display vars and safe locale/identity vars, resetting `PATH` for Linux `as=admin`.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn admin_env(
+    uid: u32,
+    mut env: Vec<(String, String)>,
+    run_dir: &std::path::Path,
+) -> Vec<(String, String)> {
     const KEEP: &[&str] = &[
-        "DISPLAY",
-        "XAUTHORITY",
-        "WAYLAND_DISPLAY",
-        "XDG_RUNTIME_DIR",
-        "XDG_SESSION_TYPE",
-        "DBUS_SESSION_BUS_ADDRESS",
         "LANG",
         "LANGUAGE",
         "LC_ALL",
@@ -106,7 +104,9 @@ fn admin_env(mut env: Vec<(String, String)>) -> Vec<(String, String)> {
         "SHELL",
     ];
     const SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    let display = crate::sessenv::sanitize(uid, &env, run_dir);
     env.retain(|(k, _)| KEEP.contains(&k.as_str()));
+    env.extend(display);
     env.push(("PATH".to_owned(), SYSTEM_PATH.to_owned()));
     env
 }
@@ -116,8 +116,11 @@ pub(crate) fn identity(who: Who) -> Res<token::Identity> {
     let id = token::for_session(who).map_err(check::token_err)?;
     #[cfg(target_os = "linux")]
     if who == Who::Admin {
+        let g = desktop_kit::session::graphical().ok_or_else(|| {
+            check::token_err(desktop_kit::Error::NotFound("no graphical session".into()))
+        })?;
         let mut id = id;
-        id.env = admin_env(id.env);
+        id.env = admin_env(g.uid, id.env, std::path::Path::new("/run/utm-mcp"));
         return Ok(id);
     }
     Ok(id)
@@ -161,12 +164,43 @@ pub fn run(r: RunReq) -> Res<Value> {
     }))
 }
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TmpDir(PathBuf);
+
+    impl TmpDir {
+        fn new() -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "utm-run-admin-env-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn admin_env_keeps_allowlist_and_resets_path() {
+        let tmp = TmpDir::new();
+        let uid = unsafe { libc::geteuid() };
+        let xauth = tmp.0.join("xauth");
+        std::fs::write(&xauth, b"cookie").unwrap();
+        let run = tmp.0.join("run");
+        let dbus = format!("unix:path=/run/user/{uid}/bus");
+
         let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
             v.iter()
                 .map(|(k, val)| ((*k).to_owned(), (*val).to_owned()))
@@ -179,11 +213,11 @@ mod tests {
             ("PATH", "/tmp/evil:/usr/bin"),
             ("FOO", "bar"),
             ("DISPLAY", ":0"),
-            ("XAUTHORITY", "/home/u/.Xauthority"),
+            ("XAUTHORITY", xauth.to_str().unwrap()),
             ("WAYLAND_DISPLAY", "wayland-0"),
-            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ("XDG_RUNTIME_DIR", "/tmp/evil-runtime"),
             ("XDG_SESSION_TYPE", "x11"),
-            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+            ("DBUS_SESSION_BUS_ADDRESS", &dbus),
             ("LANG", "en_US.UTF-8"),
             ("LANGUAGE", "en_US"),
             ("LC_ALL", "C.UTF-8"),
@@ -195,18 +229,24 @@ mod tests {
             ("LOGNAME", "root"),
             ("SHELL", "/bin/bash"),
         ]);
-        let out = admin_env(input);
+        let out = admin_env(uid, input, &run);
         let expected_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
         assert!(out.contains(&("PATH".into(), expected_path.into())));
         assert_eq!(out.iter().filter(|(k, _)| k == "PATH").count(), 1);
         for dropped in ["LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "FOO"] {
             assert!(!out.iter().any(|(k, _)| k == dropped), "{dropped}");
         }
+        assert!(!out.contains(&("XDG_RUNTIME_DIR".into(), "/tmp/evil-runtime".into())));
+        assert!(out.contains(&(
+            "XAUTHORITY".into(),
+            run.join(format!("xauth-{uid}"))
+                .to_string_lossy()
+                .into_owned()
+        )));
         for kept in [
             "DISPLAY",
             "XAUTHORITY",
             "WAYLAND_DISPLAY",
-            "XDG_RUNTIME_DIR",
             "XDG_SESSION_TYPE",
             "DBUS_SESSION_BUS_ADDRESS",
             "LANG",
@@ -222,10 +262,27 @@ mod tests {
         ] {
             assert!(out.iter().any(|(k, _)| k == kept), "{kept}");
         }
-        assert_eq!(out.len(), 17);
-        assert_eq!(
-            admin_env(vec![]),
-            vec![("PATH".into(), expected_path.into())]
+
+        let evil = admin_env(
+            uid,
+            pairs(&[
+                ("DISPLAY", "evil.com:0"),
+                ("DBUS_SESSION_BUS_ADDRESS", "unixexec:path=/bin/sh"),
+                ("WAYLAND_DISPLAY", "/tmp/sock"),
+                ("XDG_SESSION_TYPE", "bogus"),
+                ("XAUTHORITY", "/nonexistent"),
+            ]),
+            &run,
         );
+        for k in [
+            "DISPLAY",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "WAYLAND_DISPLAY",
+            "XDG_SESSION_TYPE",
+            "XAUTHORITY",
+        ] {
+            assert!(!evil.iter().any(|(ek, _)| ek == k), "{k}");
+        }
+        assert!(evil.contains(&("PATH".into(), expected_path.into())));
     }
 }
