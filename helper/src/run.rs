@@ -91,7 +91,7 @@ pub fn run(r: RunReq) -> Res<Value> {
     #[cfg(windows)]
     let tok = token::for_session(who(&r.who)?, session::current_session_id())
         .map_err(check::token_err)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let tok = token::for_session(who(&r.who)?).map_err(check::token_err)?;
     let mut child = spawn::spawn(Spawn {
         token: &tok,

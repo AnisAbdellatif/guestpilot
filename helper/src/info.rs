@@ -42,6 +42,37 @@ pub fn get() -> Value {
     info
 }
 
+#[cfg(target_os = "macos")]
+pub fn get() -> Value {
+    let foreground =
+        window::foreground().map(|w| json!({ "hwnd": w.hwnd, "title": w.title, "pid": w.pid }));
+    let screens: Vec<Value> = display::list(100)
+        .iter()
+        .map(|d| {
+            json!({
+                "x": d.x, "y": d.y, "width": d.width, "height": d.height,
+                "primary": d.primary, "scale_percent": d.scale,
+            })
+        })
+        .collect();
+    let v = capture::virtual_screen();
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": "macos",
+        "user": desktop_kit::system::token::session_user().unwrap_or_default(),
+        "session": "active",
+        "desktop": "aqua",
+        "screens": screens,
+        "virtual": { "x": v.x, "y": v.y, "width": v.width, "height": v.height },
+        "foreground": foreground,
+        // TCC grants a person must give once in the guest; without them input, windows and screenshots fail
+        "permissions": {
+            "accessibility": desktop_kit::input::trusted(),
+            "screen_recording": capture::permitted(),
+        },
+    })
+}
+
 #[cfg(windows)]
 pub fn get() -> Value {
     let fg = window::foreground();

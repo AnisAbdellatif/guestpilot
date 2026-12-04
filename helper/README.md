@@ -111,6 +111,13 @@ to return to `Default`.
 To unlock with `/ui/act`: invoke the `Lock Screen` pane (`id=InvokableLockContentControl`),
 `set_value` the `Password` edit (`id=PasswordField_2`), invoke `SubmitButton`.
 
+## macOS guests
+`utm-helper-macos-{arm64,x64}`, run by a LaunchAgent in the user's GUI session as that user (no supervisor, `as=user` only).
+Everything goes through desktop-kit's macOS backends (libproc, CoreGraphics capture/CGEvent input, Accessibility API for
+windows and the UI tree). `POST /input` (`type`, `key`, `click`, `scroll`; macOS only, 422 elsewhere) is the keyboard/mouse
+endpoint; `/info` has `permissions` (accessibility, screen_recording); a missing grant gives 403/500 naming it. Only
+`/uac` and `as=admin|system` are 422. `scripts/build_helper.sh` builds both darwin targets natively.
+
 ## Linux guests
 
 Same binary layout and API, one static musl binary per arch (`utm-helper-linux-{arm64,x64}`).
@@ -142,7 +149,7 @@ Same binary layout and API, one static musl binary per arch (`utm-helper-linux-{
   two `*-pc-windows-msvc` rustup targets, brew `llvm` and `lld`) into `src/utm_mcp/bin/`.
 - `scripts/build_helper.sh` also builds `aarch64-` and `x86_64-unknown-linux-musl` (linker `rust-lld`).
   Check: `cargo clippy --target aarch64-unknown-linux-musl -- -D warnings`.
-- Off Windows and Linux `main` prints "Windows only"; only `api`, `auth`, `check`, `closebtn`, `joblog` and `ps` compile there, so
+- Off Windows, Linux and macOS `main` prints a stub; only `api`, `auth`, `check`, `closebtn`, `joblog` and `ps` compile there, so
   `cargo test` runs their unit tests on the Mac.
 - `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`, and
   `cargo xwin clippy --target aarch64-pc-windows-msvc -- -D warnings` (also `x86_64-…`).

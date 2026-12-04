@@ -105,13 +105,13 @@ fn session_token(who: Who) -> Res<token::OwnedHandle> {
     token::for_session(who, session::current_session_id()).map_err(check::token_err)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn session_token(who: Who) -> Res<token::Identity> {
     token::for_session(who).map_err(check::token_err)
 }
 
 /// Starts `current_exe --job <id>` detached from this process.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn spawn_runner(id: &str) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};

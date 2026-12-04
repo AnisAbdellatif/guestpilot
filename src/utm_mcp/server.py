@@ -145,9 +145,13 @@ async def vm_screenshot(vm: str, hwnd: int | None = None, max_width: int | None 
 @mcp.tool()
 async def vm_key(vm: str, combos: list[str]) -> str:
     """Presses key combos in order. Each combo is QEMU qcodes joined by '-': 'ret', 'esc', 'tab',
-    'f5', 'up', 'ctrl-c', 'alt-f4', 'meta_l-r' (Win+R), 'ctrl-alt-delete', 'shift-tab'."""
+    'f5', 'up', 'ctrl-c', 'alt-f4', 'meta_l-r' (Win+R), 'ctrl-alt-delete', 'shift-tab'. macOS guests
+    (helper, needs Accessibility): the same names; meta/cmd = Command, alt = Option, e.g. 'cmd-space'."""
     vm_id = (await _run(utm.find, vm)).id
-    await _run(qmp.send_keys, vm_id, combos)
+    if await _run(guest.is_mac, vm_id):
+        await _run(guest.call, vm_id, "POST", "/input", {"action": "key", "combos": combos})
+    else:
+        await _run(qmp.send_keys, vm_id, combos)
     return f"pressed {len(combos)}"
 
 
@@ -157,6 +161,9 @@ async def vm_type(vm: str, text: str, layout: str = "auto") -> str:
     automatically (or pass e.g. layout="de"). For long text or characters the layout lacks,
     use vm_paste."""
     v = await _run(utm.find, vm)
+    if await _run(guest.is_mac, v.id):  # the helper types Unicode directly, whatever the layout
+        await _run(guest.call, v.id, "POST", "/input", {"action": "type", "text": text})
+        return f"typed {len(text)} characters"
     note = "given"
     if layout == "auto":
         layout, note = await _run(guest.layout, v.id)
@@ -177,6 +184,9 @@ async def vm_paste(vm: str, text: str) -> str:
     in the focused window. Windows and Linux (X11) guests, needs vm_helper_install once."""
     v = await _run(utm.find, vm)
     await _run(guest.set_clipboard, v.id, text)
+    if await _run(guest.is_mac, v.id):
+        await _run(guest.call, v.id, "POST", "/input", {"action": "key", "combos": ["cmd-v"]})
+        return f"pasted {len(text)} characters"
     layout, _ = await _run(guest.layout, v.id)
     await _run(qmp.send_keys, v.id, ["ctrl-" + keys.combos_for("v", layout)[0]])
     return f"pasted {len(text)} characters"
@@ -195,7 +205,7 @@ async def vm_clipboard(vm: str, text: str | None = None) -> str:
 
 @mcp.tool()
 async def vm_helper_install(vm: str) -> str:
-    """Installs (or updates) and starts the helper in a Windows or Linux guest. Windows: a SYSTEM
+    """Installs (or updates) and starts the helper in a Windows, Linux or macOS guest (macOS: a LaunchAgent as the user; needs SSH, see README). Windows: a SYSTEM
     scheduled task (at boot) that keeps a SYSTEM process in the logged-in user's session. Linux: the
     systemd unit utm-mcp-helper (root, X11 session env). It serves HTTP on the VM network behind a
     random token. It powers vm_run_user, vm_windows, vm_window,
@@ -216,7 +226,11 @@ async def vm_click(vm: str, x: int, y: int, button: str = "left", double: bool =
     """Clicks at (x, y) in the latest screenshot's pixels. button: left, right or middle.
     Needs an absolute pointer in the guest (UTM's default USB tablet)."""
     vm_id = (await _run(utm.find, vm)).id
-    await _run(qmp.pointer, vm_id, x, y, _size(vm_id), button, 2 if double else 1)
+    if await _run(guest.is_mac, vm_id):
+        body = {"action": "click", "x": x, "y": y, "button": button, "count": 2 if double else 1}
+        await _run(guest.call, vm_id, "POST", "/input", body)
+    else:
+        await _run(qmp.pointer, vm_id, x, y, _size(vm_id), button, 2 if double else 1)
     return f"clicked {button} at ({x}, {y})"
 
 
@@ -224,6 +238,9 @@ async def vm_click(vm: str, x: int, y: int, button: str = "left", double: bool =
 async def vm_scroll(vm: str, x: int, y: int, clicks: int) -> str:
     """Scrolls the wheel at (x, y); positive clicks scroll down, negative up."""
     vm_id = (await _run(utm.find, vm)).id
+    if await _run(guest.is_mac, vm_id):
+        await _run(guest.call, vm_id, "POST", "/input", {"action": "scroll", "x": x, "y": y, "clicks": clicks})
+        return f"scrolled {clicks}"
     button = "wheel-down" if clicks > 0 else "wheel-up"
     await _run(qmp.pointer, vm_id, x, y, _size(vm_id), button, abs(clicks))
     return f"scrolled {clicks}"

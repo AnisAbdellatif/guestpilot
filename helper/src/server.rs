@@ -21,6 +21,18 @@ const TOKEN_PATH: &str = r"C:\ProgramData\utm-mcp\token";
 #[cfg(target_os = "linux")]
 const TOKEN_PATH: &str = "/var/lib/utm-mcp/token";
 
+#[cfg(target_os = "macos")]
+fn token_path() -> String {
+    format!(
+        "{}/Library/Application Support/utm-mcp/token",
+        std::env::var("HOME").unwrap_or_default()
+    )
+}
+#[cfg(not(target_os = "macos"))]
+fn token_path() -> String {
+    TOKEN_PATH.into()
+}
+
 /// The previous child may still hold the port for a moment after a restart.
 fn bind() -> Option<tiny_http::Server> {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -34,6 +46,12 @@ fn bind() -> Option<tiny_http::Server> {
 }
 
 pub fn run() {
+    // Missing grants make macOS show its permission prompts here, in the user's session, for the user to confirm.
+    #[cfg(target_os = "macos")]
+    {
+        desktop_kit::input::request_trust();
+        desktop_kit::capture::request();
+    }
     // Without this Windows hands us scaled-down coordinates; physical pixels match the VM's framebuffer.
     #[cfg(windows)]
     desktop_kit::display::set_dpi_aware();
@@ -43,7 +61,7 @@ pub fn run() {
         Ok(_) => return,
         Err(_) => std::process::exit(1),
     };
-    let token: Arc<str> = match std::fs::read_to_string(TOKEN_PATH) {
+    let token: Arc<str> = match std::fs::read_to_string(token_path()) {
         Ok(t) if !t.trim().is_empty() => t.trim().into(),
         _ => std::process::exit(1),
     };

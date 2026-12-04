@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 #[cfg(windows)]
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use crate::api::ApiErr;
 use crate::api::{bad, Res};
 use crate::wins::window_json;
@@ -73,6 +73,11 @@ fn process_gone(pid: u32) -> bool {
         .unwrap_or(true)
 }
 
+#[cfg(target_os = "macos")]
+fn process_gone(pid: u32) -> bool {
+    desktop_kit::process::list().is_ok_and(|l| !l.iter().any(|p| p.pid == pid))
+}
+
 #[cfg(windows)]
 fn process_gone(pid: u32) -> bool {
     unsafe {
@@ -112,7 +117,7 @@ pub fn wait(r: WaitReq) -> Res<Value> {
             known.join(", ")
         )));
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if r.what == "uac" {
         return Err(ApiErr::msg(422, "waiting for UAC needs Windows"));
     }

@@ -5,6 +5,8 @@ output capturing` + `get result` pair returns both, so everything here goes thro
 Arguments travel as argv, never interpolated into the script, so no quoting issues.
 """
 
+import os
+import shlex
 import subprocess
 from dataclasses import dataclass
 
@@ -197,10 +199,33 @@ def ips(vm: str) -> list[str]:
     return [ip for ip in osa(_IP, vm).splitlines() if ip]
 
 
+def _ssh(vm: str, argv: list[str], timeout: float) -> ExecResult:
+    """Apple Virtualization guests have no guest agent: run over SSH as UTM_MCP_SSH_USER (key
+    UTM_MCP_SSH_KEY, else the usual ones; never a password). The host key is not pinned
+    (shortcut: a local VM whose address gets reused; pin it if the network isn't yours)."""
+    user = os.environ.get("UTM_MCP_SSH_USER")
+    if not user:
+        raise UtmError("Apple-backend VMs have no guest agent: enable Remote Login in the guest, authorize a key and set UTM_MCP_SSH_USER (and UTM_MCP_SSH_KEY)")
+    ip = next((i for i in ips(vm) if "." in i), None)
+    if ip is None:
+        raise UtmError("the guest reports no IPv4 address")
+    key = os.environ.get("UTM_MCP_SSH_KEY")
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+           "-o", "LogLevel=ERROR", "-o", f"ConnectTimeout={min(int(timeout), 15)}",
+           *(["-i", key, "-o", "IdentitiesOnly=yes"] if key else []), f"{user}@{ip}", shlex.join(argv)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return ExecResult(None, "", "still running after the timeout (the ssh session was dropped)", True)
+    return ExecResult(r.returncode, r.stdout, r.stderr, False)
+
+
 def execute(vm: str, argv: list[str], timeout: float = 60) -> ExecResult:
     """Runs argv[0] with argv[1:] in the guest (as the guest agent's user) and waits for it."""
     if not argv:
         raise UtmError("argv must name an executable")
+    if find(vm).backend == "apple":
+        return _ssh(vm, argv, timeout)
     return parse_exec(osa(_EXEC, vm, str(timeout), *argv, timeout=timeout + 60))
 
 

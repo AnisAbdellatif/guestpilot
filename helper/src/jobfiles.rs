@@ -16,12 +16,15 @@ pub const DIR: &str = r"C:\ProgramData\utm-mcp\jobs";
 #[cfg(target_os = "linux")]
 pub const DIR: &str = "/var/lib/utm-mcp/jobs";
 /// Only so the unit tests build on the host; the helper runs on Windows and Linux.
-#[cfg(not(any(windows, target_os = "linux")))]
+// shortcut: /tmp is world-listable (job files are 0600) and cleared on reboot; move under the user's Library if that matters
+#[cfg(target_os = "macos")]
+pub const DIR: &str = "/private/tmp/utm-mcp-jobs";
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub const DIR: &str = "/nonexistent";
 
 /// Job files are private to the helper's user (root on Linux).
 fn private(o: &mut OpenOptions) -> &mut OpenOptions {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(o, 0o600);
     o
 }

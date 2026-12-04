@@ -29,6 +29,8 @@ EXE = DIR + r"\utm-helper.exe"
 TASK = "utm-mcp-helper"
 LINUX_DIR = "/var/lib/utm-mcp"
 UNIT = "utm-mcp-helper"
+MAC_DIR = "$HOME/Library/Application Support/utm-mcp"
+MAC_LABEL = "com.utm-mcp.helper"
 BIN = Path(__file__).parent / "bin"
 RELEASES = "https://github.com/AnisAbdellatif/utm-mcp/releases/download"
 NOT_RUNNING = "helper not running: call vm_helper_install"
@@ -122,6 +124,50 @@ rm -f /etc/systemd/system/{unit}.service; systemctl daemon-reload
 pkill -x utm-helper; rm -rf {dir}; echo ok
 """
 
+# Runs as the guest user (over SSH): stop any old helper, make the token in the guest (never in argv).
+_MAC_PREPARE = r"""
+launchctl bootout gui/$(id -u)/{label} 2>/dev/null; pkill -x utm-helper; sleep 0.5
+umask 077; d="{dir}"; mkdir -p "$d" && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$d/token" && test -s "$d/token" && echo ok
+"""
+
+# Runs as the guest user: a LaunchAgent in their GUI session (so it has their pasteboard and, once granted, Screen Recording).
+_MAC_START = """
+d="{dir}"; chmod 755 "$d/utm-helper"; p="$HOME/Library/LaunchAgents/{label}.plist"; mkdir -p "$HOME/Library/LaunchAgents"
+cat > "$p" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>{label}</string>
+<key>ProgramArguments</key><array><string>$d/utm-helper</string><string>--session</string></array>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+</dict></plist>
+EOF
+launchctl bootstrap gui/$(id -u) "$p" && echo ok
+"""
+
+# Runs as the guest user: sign the helper with a stable self-signed identity (kept in its own keychain with an
+# empty password, so no GUI prompt). macOS grants Accessibility / Screen Recording to a code signature; an
+# ad-hoc one changes with every build and loses the grant on each update.
+_MAC_SIGN = r"""
+d="{dir}"; kc="$d/sign.keychain-db"
+codesign -dvv "$d/utm-helper" 2>&1 | grep -q "Authority=Developer ID" && echo ok && exit 0
+if ! security find-identity -p codesigning "$kc" 2>/dev/null | grep -q utm-mcp-helper; then
+  t=$(mktemp -d) && cd "$t" || exit 1
+  printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=utm-mcp-helper\n[ext]\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\nbasicConstraints=critical,CA:false\n' > o.cnf
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -days 3650 -config o.cnf 2>/dev/null &&
+  openssl pkcs12 -export -inkey k.pem -in c.pem -out c.p12 -passout pass:x 2>/dev/null || exit 1
+  rm -f "$kc"; security create-keychain -p "" "$kc" && security set-keychain-settings "$kc" &&
+  security import c.p12 -k "$kc" -P x -T /usr/bin/codesign >/dev/null &&
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" "$kc" >/dev/null || exit 1
+  rm -rf "$t"
+fi
+security unlock-keychain -p "" "$kc" && codesign --force --keychain "$kc" -s utm-mcp-helper "$d/utm-helper" && echo ok
+"""
+
+_MAC_UNINSTALL = """
+launchctl bootout gui/$(id -u)/{label} 2>/dev/null; pkill -x utm-helper
+rm -f "$HOME/Library/LaunchAgents/{label}.plist"; rm -rf "{dir}"; echo ok
+"""
+
 # Runs as SYSTEM: the reverse of _PREPARE + _START.
 _UNINSTALL = r"""
 $ErrorActionPreference = 'SilentlyContinue'
@@ -155,6 +201,10 @@ def is_windows(vm: str) -> bool:
         return False
 
 
+def is_mac(vm: str) -> bool:
+    return utm.find(vm).backend == "apple"  # shortcut: Apple Virtualization guests are macOS here (Linux on it would need a uname check)
+
+
 class HelperError(utm.UtmError):
     """A failed helper request; `code` is the HTTP status, None when the helper couldn't be reached."""
 
@@ -164,7 +214,10 @@ class HelperError(utm.UtmError):
 
 
 def _connect(vm: str) -> tuple[str, str]:
-    argv = ["cmd.exe", "/c", "type", DIR + r"\token"] if is_windows(vm) else ["cat", LINUX_DIR + "/token"]
+    if is_mac(vm):
+        argv = ["sh", "-c", f'cat "{MAC_DIR}/token"']
+    else:
+        argv = ["cmd.exe", "/c", "type", DIR + r"\token"] if is_windows(vm) else ["cat", LINUX_DIR + "/token"]
     r = utm.execute(vm, argv, 15)
     if r.exit_code != 0 or not r.stdout.strip():
         raise HelperError("helper not installed: call vm_helper_install")
@@ -261,13 +314,15 @@ def binary(name: str) -> Path:
 
 def uninstall_helper(vm: str) -> str:
     _conn.pop(vm, None)
-    if is_windows(vm):
+    if is_mac(vm):
+        _sh(vm, _MAC_UNINSTALL.format(dir=MAC_DIR, label=MAC_LABEL), "uninstall")
+    elif is_windows(vm):
         out = _ps(vm, _UNINSTALL.format(dir=DIR, task=TASK), 60)
         if out != "ok":
             raise utm.UtmError(f"uninstall failed: {out[:200]!r}")
     else:
         _sh(vm, _LINUX_UNINSTALL.format(dir=LINUX_DIR, unit=UNIT, port=PORT), "uninstall")
-    return "uninstalled: helper stopped, task/unit, firewall rule and files removed"
+    return "uninstalled: helper stopped, task/unit/agent, firewall rule and files removed"
 
 
 def _install_linux(vm: str) -> str:
@@ -285,7 +340,23 @@ def _install_linux(vm: str) -> str:
     return _await_helper(vm, "root")
 
 
+def _install_macos(vm: str) -> str:
+    arch = {"arm64": "arm64", "x86_64": "x64"}.get(utm.execute(vm, ["uname", "-m"], 15).stdout.strip())
+    if arch is None:
+        raise utm.UtmError("unsupported guest architecture: arm64 or x86_64 only")
+    exe = binary(f"utm-helper-macos-{arch}")
+    _conn.pop(vm, None)
+    _sh(vm, _MAC_PREPARE.format(dir=MAC_DIR, label=MAC_LABEL), "preparing the guest")
+    home = utm.execute(vm, ["sh", "-c", 'printf %s "$HOME"'], 15).stdout.strip()
+    transfer.transfer(vm, exe, home + "/Library/Application Support/utm-mcp/utm-helper", upload=False)
+    _sh(vm, _MAC_SIGN.format(dir=MAC_DIR), "signing the helper")
+    _sh(vm, _MAC_START.format(dir=MAC_DIR, label=MAC_LABEL), "starting the helper")
+    return _await_helper(vm, "the user")
+
+
 def install_helper(vm: str) -> str:
+    if is_mac(vm):
+        return _install_macos(vm)
     if not is_windows(vm):
         return _install_linux(vm)
     # the guest agent may be an emulated x64 process, so the environment says AMD64 on ARM64: ask the CPU

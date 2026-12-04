@@ -72,6 +72,21 @@ guest agent or QEMU monitor.
   - Screenshots use GDI, so they need no QMP and no Full Disk Access.
   - Build both architectures from macOS with `scripts/build_helper.sh` (needs `cargo-xwin`, the
     two `*-pc-windows-msvc` rustup targets, brew `llvm` and `lld`).
+- **The macOS helper** (Apple Virtualization VMs, `utm-helper-macos-{arm64,x64}`) works without a guest
+  agent, QMP or the other tools' channel: enable Remote Login in the guest, authorize a key
+  and set `UTM_MCP_SSH_USER` (and `UTM_MCP_SSH_KEY`) for the MCP server. `vm_exec`, `vm_push` and `vm_pull`
+  then run over SSH (key only, no password), and `vm_helper_install` makes a LaunchAgent
+  `com.utm-mcp.helper` in the user's GUI session (token in `~/Library/Application Support/utm-mcp/`).
+  - Works: `vm_run_user` (`as_=user` only), jobs, `vm_ps`/`vm_kill`, `vm_clipboard`/`vm_paste`, `vm_info`,
+    `vm_screenshot`, `vm_windows`/`vm_window`/`vm_wait`/`vm_close`, `vm_ui_tree`/`vm_ui_act` (Accessibility API),
+    and input without QMP: `vm_click`, `vm_type` (Unicode, any layout), `vm_key` (`cmd-space`; meta = Command,
+    alt = Option), `vm_scroll`, `vm_paste` (Cmd+V). Coordinates are physical pixels of the main display.
+  - Grant **Accessibility** and **Screen & System Audio Recording** to `utm-helper` once in System Settings
+    (`vm_info` shows `permissions`). `vm_helper_install` signs the binary with a stable self-signed identity
+    (own keychain, empty password) so the grants survive updates; an ad-hoc signature would lose them on every build.
+  - Limits: `as_` admin/system and UAC are 422; main display only; maximize resizes (not full screen); no
+    input at the login window or a locked screen (the helper is a per-user LaunchAgent: use auto-login).
+  - `vm_reboot` asks UTM for a clean shutdown. Jobs live in `/private/tmp/utm-mcp-jobs` (cleared on reboot).
 - **The Linux helper** is the same binary and HTTP API, built static (musl) as
   `utm-helper-linux-{arm64,x64}`. `vm_helper_install` pushes it to `/var/lib/utm-mcp/` (0700 root),
   generates the token inside the guest (it never appears on a command line) and enables the systemd

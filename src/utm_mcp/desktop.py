@@ -1,4 +1,4 @@
-"""MCP tools backed by the in-guest helper (Windows and Linux X11): run programs, windows, UI Automation, waits, UAC.
+"""MCP tools backed by the in-guest helper (Windows, Linux X11 and macOS): run programs, windows, UI Automation, waits, UAC.
 
 Plain async functions; server.py registers them. They work without QMP but need
 vm_helper_install once per VM.
@@ -43,7 +43,7 @@ async def vm_windows(vm: str) -> str:
     """Lists the visible top-level windows, front first: hwnd, title, class, pid, process, x, y,
     width, height, focused, minimized, maximized (physical screen pixels). Use the hwnd with
     vm_window, vm_ui_tree, vm_ui_act and vm_screenshot. Linux: X11 only (hwnd = X window id);
-    Wayland returns an error."""
+    Wayland returns an error. macOS: hwnd = CGWindowID; titles need Screen Recording granted to the helper."""
     return _compact(await _call(vm, "GET", "/windows"))
 
 
@@ -59,7 +59,7 @@ async def vm_ui_tree(vm: str, hwnd: int | None = None, max_depth: int = 8, max_n
     name, id (AutomationId), class, x, y, width, height, enabled, focused, offscreen, value,
     children. Empty fields are left out; truncated=true at the root means max_nodes was hit.
     Read controls and their text exactly this way instead of screenshots when possible.
-    Windows only."""
+    Windows, Linux (AT-SPI) and macOS (Accessibility API; needs that permission granted to the helper)."""
     body = {"hwnd": hwnd, "max_depth": max_depth, "max_nodes": max_nodes}
     return _compact(await _call(vm, "POST", "/ui/tree", {k: v for k, v in body.items() if v is not None}, 120))
 
@@ -78,7 +78,8 @@ async def vm_ui_act(
     case-insensitive), role (e.g. Button, Edit) and id (AutomationId) match the given ones, and
     acts on it through UI Automation, with no coordinates. action: invoke (click a button or
     menu item), set_value (needs value; text boxes), toggle, select, expand, collapse, focus.
-    If nothing matches, the error lists candidate elements. Windows only."""
+    If nothing matches, the error lists candidate elements. Windows, Linux and macOS (roles are
+    UIA-like names: Button, Edit, Text, CheckBox...)."""
     body = dict(action=action, name=name, role=role, id=id, nth=nth, value=value, hwnd=hwnd)
     return await _call(vm, "POST", "/ui/act", {k: v for k, v in body.items() if v is not None}, 120)
 
@@ -103,7 +104,8 @@ async def vm_wait(
 async def vm_info(vm: str) -> dict:
     """The helper's view of the desktop: os, user, session (active / locked / uac on Windows; active /
     locked / none on Linux), desktop (Windows: Default, or Winlogon for the lock screen and UAC;
-    Linux: x11 / wayland), screens (x, y, width, height, primary, scale_percent), virtual screen,
+    Linux: x11 / wayland; macOS: aqua, plus permissions: accessibility and screen_recording, which must
+    be true for input, windows, UI tree and screenshots), screens (x, y, width, height, primary, scale_percent), virtual screen,
     keyboard layout hkl (Windows), foreground window."""
     return await _call(vm, "GET", "/info")
 

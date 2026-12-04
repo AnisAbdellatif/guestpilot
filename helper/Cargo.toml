@@ -5,7 +5,8 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
-desktop-kit = { version = "0.4.0", git = "https://github.com/AnisAbdellatif/desktop-kit", tag = "v0.4.0", features = ["uac"] }
+# dev only until desktop-kit v0.5.0 is tagged and pushed; then back to: git = "https://github.com/AnisAbdellatif/desktop-kit", tag = "v0.5.0"
+desktop-kit = { version = "0.5.0", path = "../../desktop-kit", features = ["uac"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tiny_http = "0.12"
@@ -19,7 +20,7 @@ windows = { version = "0.62", features = [
   "Win32_System_Threading",
 ] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 arboard = { version = "3", default-features = false }
 
 [profile.release]

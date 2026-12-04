@@ -34,7 +34,7 @@ pub fn ui_act(action: &str, value: Option<&str>) -> Res<UiAct> {
 }
 
 /// `/uac`'s action: None = inspect, Some(true) = allow, Some(false) = deny.
-#[cfg_attr(target_os = "linux", allow(dead_code))] // Windows-only: /uac
+#[cfg_attr(not(windows), allow(dead_code))] // Windows-only: /uac
 pub fn uac_action(action: &str) -> Res<Option<bool>> {
     match action {
         "inspect" => Ok(None),
@@ -64,7 +64,7 @@ pub fn spawn_err(e: Error) -> ApiErr {
 }
 
 /// `/uac` allow/deny: a credentials prompt (non-admin user) can't be answered.
-#[cfg_attr(target_os = "linux", allow(dead_code))] // Windows-only: /uac
+#[cfg_attr(not(windows), allow(dead_code))] // Windows-only: /uac
 pub fn uac_answer_err(e: Error) -> ApiErr {
     match e {
         Error::Unsupported(m) => ApiErr::msg(409, m),
