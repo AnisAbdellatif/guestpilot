@@ -79,14 +79,24 @@ def run(vm_id: str, commands: list[tuple[str, dict]], timeout: float = 15) -> ob
 
 def _read_reply(f) -> object:
     while True:
-        line = f.readline()
+        line = f.readline(1 << 20)
         if not line:
             raise QmpError("QMP connection closed")
-        msg = json.loads(line)
-        if "error" in msg:
-            raise QmpError(f"{msg['error'].get('class')}: {msg['error'].get('desc')}")
-        if "return" in msg or "QMP" in msg:
-            return msg.get("return")
+        if not line.endswith("\n"):
+            raise QmpError("QMP reply line too large")
+        try:
+            msg = json.loads(line)
+            if not isinstance(msg, dict):
+                raise QmpError(f"invalid QMP reply: expected object, got {type(msg).__name__}")
+            if "error" in msg:
+                err = msg["error"]
+                if not isinstance(err, dict):
+                    raise QmpError(f"invalid QMP error: {err!r}")
+                raise QmpError(f"{err.get('class')}: {err.get('desc')}")
+            if "return" in msg or "QMP" in msg:
+                return msg.get("return")
+        except (ValueError, TypeError, AttributeError) as e:
+            raise QmpError(f"invalid QMP reply: {e}") from e
         # anything else is an asynchronous event: skip it
 
 

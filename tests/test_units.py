@@ -1,3 +1,4 @@
+import io
 import json
 import shutil
 import socket
@@ -170,3 +171,34 @@ def test_send_keys_waits_for_the_guest_to_drain_the_queue(monkeypatch):
     monkeypatch.setattr(qmp.time, "sleep", slept.append)
     qmp.send_keys("vm", ["a"] * 100)
     assert slept[0] >= 100 * qmp.DRAIN_PER_COMBO - 0.5
+
+
+def test_read_reply_rejects_malformed_or_oversized_lines():
+    for bad in (
+        "",
+        "not json\n",
+        "[]\n",
+        "123\n",
+        '"str"\n',
+        "null\n",
+        '{"error": "boom"}\n',
+        '{"error": null}\n',
+        '{"error": 42}\n',
+        '{"error": []}\n',
+        '{"return": {}}',
+        '{"return": "' + "a" * (1 << 20) + '"}\n',
+    ):
+        with pytest.raises(qmp.QmpError):
+            qmp._read_reply(io.StringIO(bad))
+
+    with pytest.raises(qmp.QmpError, match="too large"):
+        qmp._read_reply(io.StringIO("x" * ((1 << 20) + 1) + "\n"))
+
+    with pytest.raises(qmp.QmpError, match="GenericError: boom"):
+        qmp._read_reply(io.StringIO('{"error": {"class": "GenericError", "desc": "boom"}}\n'))
+
+    exact_limit = '{"return": "' + "a" * ((1 << 20) - len('{"return": ""}\n')) + '"}\n'
+    assert len(exact_limit) == (1 << 20)
+    assert qmp._read_reply(io.StringIO('{"event": "NOISE"}\n' + exact_limit)) == "a" * (
+        (1 << 20) - len('{"return": ""}\n')
+    )
