@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 
+use hyper::Method;
 use serde_json::Value;
-use tiny_http::{Method, Request};
 #[cfg(windows)]
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-use crate::api::{self, ApiErr, Reply, Res};
+use crate::api::{self, ApiErr, Reply, Req, Res};
 #[cfg(windows)]
 use crate::uac;
 use crate::{clip, close, info, input, job, ps, run, shot, ui, wait, wins};
@@ -37,33 +37,31 @@ fn json(v: Res<Value>) -> Res<Reply> {
     v.map(Reply::Json)
 }
 
-pub fn route(req: &mut Request) -> Res<Reply> {
-    let method = req.method().clone();
-    let url = req.url().to_string();
-    let (path, query): (&str, HashMap<String, String>) = api::split_url(&url);
-    match (&method, path) {
-        (Method::Get, "/info") => json(Ok(info::get())),
-        (Method::Get, "/windows") => json(Ok(wins::list())),
-        (Method::Get, "/screenshot") => shot::screenshot(&query),
-        (Method::Get, "/clipboard") => json(clip::get()),
-        (Method::Put, "/clipboard") => json(clip::set(api::body(req)?)),
-        (Method::Post, "/input") => json(input::input(api::body(req)?)),
-        (Method::Post, "/run") => json(run::run(api::body(req)?)),
-        (Method::Post, "/window") => json(wins::act(api::body(req)?)),
-        (Method::Post, "/ui/tree") => json(ui::tree(api::body(req)?)),
-        (Method::Post, "/ui/act") => json(ui::act(api::body(req)?)),
+pub fn route(req: &Req) -> Res<Reply> {
+    let (path, query): (&str, HashMap<String, String>) = api::split_url(&req.url);
+    match (req.method.clone(), path) {
+        (Method::GET, "/info") => json(Ok(info::get())),
+        (Method::GET, "/windows") => json(Ok(wins::list())),
+        (Method::GET, "/screenshot") => shot::screenshot(&query),
+        (Method::GET, "/clipboard") => json(clip::get()),
+        (Method::PUT, "/clipboard") => json(clip::set(api::body(req)?)),
+        (Method::POST, "/input") => json(input::input(api::body(req)?)),
+        (Method::POST, "/run") => json(run::run(api::body(req)?)),
+        (Method::POST, "/window") => json(wins::act(api::body(req)?)),
+        (Method::POST, "/ui/tree") => json(ui::tree(api::body(req)?)),
+        (Method::POST, "/ui/act") => json(ui::act(api::body(req)?)),
         #[cfg(not(windows))]
-        (Method::Post, "/uac") => Err(ApiErr::msg(422, "/uac needs Windows")),
+        (Method::POST, "/uac") => Err(ApiErr::msg(422, "/uac needs Windows")),
         #[cfg(windows)]
-        (Method::Post, "/uac") => json(uac::uac(api::body(req)?)),
-        (Method::Post, "/wait") => json(wait::wait(api::body(req)?)),
-        (Method::Get, "/ps") => json(ps::get(&query)),
-        (Method::Post, "/ps/kill") => json(ps::kill(api::body(req)?)),
-        (Method::Post, "/job/start") => json(job::start(api::body(req)?)),
-        (Method::Get, "/job") => json(job::get(&query)),
-        (Method::Post, "/job/stop") => json(job::stop(api::body(req)?)),
-        (Method::Get, "/jobs") => json(job::list()),
-        (Method::Post, "/close") => json(close::close(api::body(req)?)),
+        (Method::POST, "/uac") => json(uac::uac(api::body(req)?)),
+        (Method::POST, "/wait") => json(wait::wait(api::body(req)?)),
+        (Method::GET, "/ps") => json(ps::get(&query)),
+        (Method::POST, "/ps/kill") => json(ps::kill(api::body(req)?)),
+        (Method::POST, "/job/start") => json(job::start(api::body(req)?)),
+        (Method::GET, "/job") => json(job::get(&query)),
+        (Method::POST, "/job/stop") => json(job::stop(api::body(req)?)),
+        (Method::GET, "/jobs") => json(job::list()),
+        (Method::POST, "/close") => json(close::close(api::body(req)?)),
         _ => Err(ApiErr::msg(404, "unknown endpoint")),
     }
 }
