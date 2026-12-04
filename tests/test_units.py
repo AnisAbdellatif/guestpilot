@@ -113,7 +113,7 @@ def test_serve_once_download_and_upload(tmp_path):
 
 def test_curl_argv_picks_windows_curl_by_path():
     assert transfer.curl_argv(r"C:\t\a.zip", "http://h/x", False)[:2] == ["curl.exe", "-sSf"]
-    assert transfer.curl_argv("/tmp/a", "http://h/x", True) == ["curl", "-sSf", "-T", "/tmp/a", "http://h/x"]
+    assert transfer.curl_argv("/tmp/a", "http://h/x", True)[3:] == ["sh", "/tmp/a", "-T", "http://h/x"]
 
 
 def test_ppm_to_png_keeps_pixels_even_when_data_starts_with_whitespace():

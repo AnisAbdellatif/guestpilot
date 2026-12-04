@@ -4,6 +4,7 @@ The guest agent's file channel moves a few hundred KB/s; a one-shot HTTP server 
 address facing the VM moves hundreds of MB/s. It serves (or accepts) exactly one random path.
 """
 
+import contextlib
 import http.server
 import ipaddress
 import secrets
@@ -35,20 +36,67 @@ def is_windows_path(path: str) -> bool:
     return len(path) > 2 and path[1] == ":" and path[2] in "\\/"
 
 
+# Root-run curl must carry no more authority than whoever controls the path: refuse links a
+# non-root user planted and write as the owner of the last non-root component (GNU stat, setpriv).
+_POSIX = r'''set -f; p=$1
+[ "$(id -u)" = 0 ] || exec curl -sSf "$2" "$p" "$3"
+case $p in /*) ;; *) echo "guest_path must be absolute" >&2; exit 64;; esac
+o=0:0 c=; IFS=/; for s in ${p#/}; do c=$c/$s
+  if [ -L "$c" ] && [ "$(stat -c %u "$c")" != 0 ]; then echo "refusing link: $c" >&2; exit 65; fi
+  if [ -e "$c" ]; then x=$(stat -L -c %u:%g "$c"); [ "${x%%:*}" = 0 ] || o=$x; fi
+done; unset IFS
+[ "$o" = 0:0 ] && exec curl -sSf "$2" "$p" "$3"
+exec setpriv --reuid="${o%%:*}" --regid="${o#*:}" --clear-groups curl -sSf "$2" "$p" "$3"'''
+
+
 def curl_argv(guest_path: str, url: str, upload: bool) -> list[str]:
-    exe = "curl.exe" if is_windows_path(guest_path) else "curl"
-    return [exe, "-sSf", "-T" if upload else "-o", guest_path, url]
+    flag = "-T" if upload else "-o"
+    if is_windows_path(guest_path):
+        # shortcut: SYSTEM curl.exe still follows junctions; route user-profile paths through the helper as the user
+        return ["curl.exe", "-sSf", flag, guest_path, url]
+    return ["/bin/sh", "-c", _POSIX, "sh", guest_path, flag, url]
 
 
 def serve_once(bind_ip: str, local: Path, upload: bool, run_guest: Callable[[str], None]) -> None:
     """Serves `local` for download (or receives it when `upload`) at a secret URL while
     `run_guest(url)` runs the guest side; returns once that finishes."""
     token = "/" + secrets.token_urlsafe(16)
+    lock = threading.Lock()
+    claimed = False
+    closing = False
+    conns: set[socket.socket] = set()
+
+    def claim() -> bool:
+        nonlocal claimed
+        with lock:
+            if claimed:
+                return False
+            claimed = True
+            return True
+
+    class Server(http.server.ThreadingHTTPServer):
+        def process_request(self, request, client_address):
+            with lock:
+                conns.add(request)
+            super().process_request(request, client_address)
+
+        def shutdown_request(self, request):
+            with lock:
+                conns.discard(request)
+            super().shutdown_request(request)
+
+        def handle_error(self, request, client_address):
+            if not closing:
+                super().handle_error(request, client_address)
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        timeout = 30  # drop idle peers
+
         def do_GET(self):
             if upload or self.path != token:
                 return self.send_error(404)
+            if not claim():
+                return self.send_error(410)
             self.send_response(200)
             self.send_header("Content-Length", str(local.stat().st_size))
             self.end_headers()
@@ -58,7 +106,14 @@ def serve_once(bind_ip: str, local: Path, upload: bool, run_guest: Callable[[str
         def do_PUT(self):
             if not upload or self.path != token:
                 return self.send_error(404)
-            remaining = int(self.headers.get("Content-Length", 0))
+            if not claim():
+                return self.send_error(410)
+            vals = self.headers.get_all("Content-Length") or []
+            if not vals:
+                return self.send_error(411)
+            if len(vals) > 1 or not (vals[0].isascii() and vals[0].isdigit()):
+                return self.send_error(400)
+            remaining = int(vals[0])
             with local.open("wb") as f:
                 while remaining:
                     chunk = self.rfile.read(min(remaining, 1 << 20))
@@ -66,19 +121,29 @@ def serve_once(bind_ip: str, local: Path, upload: bool, run_guest: Callable[[str
                         break
                     f.write(chunk)
                     remaining -= len(chunk)
+            if remaining:
+                return self.send_error(400, "short body")
             self.send_response(201)
             self.end_headers()
 
         def log_message(self, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer((bind_ip, 0), Handler)
+    server = Server((bind_ip, 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         run_guest(f"http://{bind_ip}:{server.server_port}{token}")
     finally:
+        closing = True
         server.shutdown()
         server.server_close()
+        with lock:
+            open_conns = list(conns)
+        for c in open_conns:  # no handler outlives the tool call
+            with contextlib.suppress(OSError):
+                c.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                c.close()
 
 
 def transfer(vm: str, local: Path, guest_path: str, upload: bool) -> int:

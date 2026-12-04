@@ -1,5 +1,3 @@
-import subprocess
-
 import pytest
 
 from utm_mcp import guest, transfer, utm
@@ -63,11 +61,11 @@ def test_ssh_quotes_argv_and_uses_the_key(monkeypatch):
     monkeypatch.setattr(utm, "ips", lambda vm: ["fe80::1", "10.0.0.7"])
     seen = {}
 
-    def run(cmd, **k):
+    def capped(cmd, timeout):
         seen["cmd"] = cmd
-        return subprocess.CompletedProcess(cmd, 3, "out", "err")
+        return utm.ExecResult(3, "out", "err", False)
 
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(utm, "_capped", capped)
     r = utm._ssh("vm", ["sh", "-c", "echo 'a b'"], 5)
     assert (r.exit_code, r.stdout, r.stderr) == (3, "out", "err")
     assert seen["cmd"][-2:] == ["macos@10.0.0.7", "sh -c 'echo '\"'\"'a b'\"'\"''"]
