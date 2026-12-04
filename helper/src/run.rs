@@ -84,6 +84,45 @@ pub fn who(name: &str) -> Res<Who> {
     }
 }
 
+/// Keeps only session display/locale/identity vars and resets `PATH` for Linux `as=admin`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn admin_env(mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+    const KEEP: &[&str] = &[
+        "DISPLAY",
+        "XAUTHORITY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "XDG_SESSION_TYPE",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "LANG",
+        "LANGUAGE",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "TERM",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+    ];
+    const SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    env.retain(|(k, _)| KEEP.contains(&k.as_str()));
+    env.push(("PATH".to_owned(), SYSTEM_PATH.to_owned()));
+    env
+}
+
+#[cfg(unix)]
+pub(crate) fn identity(who: Who) -> Res<token::Identity> {
+    let id = token::for_session(who).map_err(check::token_err)?;
+    #[cfg(target_os = "linux")]
+    if who == Who::Admin {
+        let mut id = id;
+        id.env = admin_env(id.env);
+        return Ok(id);
+    }
+    Ok(id)
+}
+
 pub fn run(r: RunReq) -> Res<Value> {
     if r.argv.is_empty() {
         return Err(bad("argv must name an executable"));
@@ -92,7 +131,7 @@ pub fn run(r: RunReq) -> Res<Value> {
     let tok = token::for_session(who(&r.who)?, session::current_session_id())
         .map_err(check::token_err)?;
     #[cfg(unix)]
-    let tok = token::for_session(who(&r.who)?).map_err(check::token_err)?;
+    let tok = identity(who(&r.who)?)?;
     let mut child = spawn::spawn(Spawn {
         token: &tok,
         argv: &r.argv,
@@ -120,4 +159,73 @@ pub fn run(r: RunReq) -> Res<Value> {
         "pid": child.pid, "exit_code": code.map(|c| c as i32),
         "stdout": out.text(), "stderr": err.text(), "timed_out": timed_out,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_env_keeps_allowlist_and_resets_path() {
+        let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|(k, val)| ((*k).to_owned(), (*val).to_owned()))
+                .collect()
+        };
+        let input = pairs(&[
+            ("LD_PRELOAD", "/tmp/pwn.so"),
+            ("LD_LIBRARY_PATH", "/tmp/lib"),
+            ("PYTHONPATH", "/tmp/py"),
+            ("PATH", "/tmp/evil:/usr/bin"),
+            ("FOO", "bar"),
+            ("DISPLAY", ":0"),
+            ("XAUTHORITY", "/home/u/.Xauthority"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ("XDG_SESSION_TYPE", "x11"),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+            ("LANG", "en_US.UTF-8"),
+            ("LANGUAGE", "en_US"),
+            ("LC_ALL", "C.UTF-8"),
+            ("LC_CTYPE", "C.UTF-8"),
+            ("LC_MESSAGES", "en_US.UTF-8"),
+            ("TERM", "xterm-256color"),
+            ("HOME", "/root"),
+            ("USER", "root"),
+            ("LOGNAME", "root"),
+            ("SHELL", "/bin/bash"),
+        ]);
+        let out = admin_env(input);
+        let expected_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+        assert!(out.contains(&("PATH".into(), expected_path.into())));
+        assert_eq!(out.iter().filter(|(k, _)| k == "PATH").count(), 1);
+        for dropped in ["LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "FOO"] {
+            assert!(!out.iter().any(|(k, _)| k == dropped), "{dropped}");
+        }
+        for kept in [
+            "DISPLAY",
+            "XAUTHORITY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "XDG_SESSION_TYPE",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "LANG",
+            "LANGUAGE",
+            "LC_ALL",
+            "LC_CTYPE",
+            "LC_MESSAGES",
+            "TERM",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+        ] {
+            assert!(out.iter().any(|(k, _)| k == kept), "{kept}");
+        }
+        assert_eq!(out.len(), 17);
+        assert_eq!(
+            admin_env(vec![]),
+            vec![("PATH".into(), expected_path.into())]
+        );
+    }
 }
