@@ -86,8 +86,11 @@ def test_serve_once_is_single_use_for_get_and_put(tmp_path):
             urllib.request.urlopen(urllib.request.Request(url, data=b"second", method="PUT"))
         assert second.value.code == 410
 
-    transfer.serve_once("127.0.0.1", dst, True, put_twice)
-    assert dst.read_bytes() == b"first"
+    res = transfer.serve_once("127.0.0.1", dst, True, put_twice)
+    assert res.claimed and res.complete and res.part is not None
+    assert not dst.exists()
+    assert res.part.read_bytes() == b"first"
+    res.part.unlink()
 
 
 def test_serve_once_closes_idle_connections_on_exit(tmp_path):
@@ -134,13 +137,14 @@ def test_capped_limits_output_returns_exit_code_and_enforces_timeout():
     assert time.monotonic() - t0 < 3.0
 
 
-def test_ssh_disables_forwarding_and_keeps_host_key_options(monkeypatch):
+def test_ssh_disables_forwarding_and_keeps_host_key_options(monkeypatch, tmp_path):
+    monkeypatch.setattr(utm, "STATE_DIR", tmp_path)
     monkeypatch.setenv("UTM_MCP_SSH_USER", "alice")
     monkeypatch.delenv("UTM_MCP_SSH_KEY", raising=False)
     monkeypatch.setattr(utm, "ips", lambda vm: ["10.0.0.9"])
     seen = {}
 
-    def capped(cmd, timeout):
+    def capped(cmd, timeout, input=None):
         seen["cmd"] = cmd
         return utm.ExecResult(0, "ok\n", "", False)
 
@@ -150,17 +154,18 @@ def test_ssh_disables_forwarding_and_keeps_host_key_options(monkeypatch):
     cmd = seen["cmd"]
     assert "-a" in cmd and "-x" in cmd
     assert any(cmd[i : i + 2] == ["-o", "ClearAllForwardings=yes"] for i in range(len(cmd) - 1))
-    assert "StrictHostKeyChecking=no" in cmd
-    assert "UserKnownHostsFile=/dev/null" in cmd
+    assert "StrictHostKeyChecking=accept-new" in cmd
+    assert "HostKeyAlias=utm-vm" in cmd
+    assert f"UserKnownHostsFile={tmp_path / 'known_hosts'}" in cmd
 
 
 def test_curl_argv_posix_shape_and_non_root_exec(tmp_path):
-    argv_get = transfer.curl_argv("/tmp/out", "http://127.0.0.1:9/tok", False)
+    argv_get = transfer.curl_argv("/tmp/out", False)
     assert argv_get[:2] == ["/bin/sh", "-c"]
-    assert argv_get[3:] == ["sh", "/tmp/out", "-o", "http://127.0.0.1:9/tok"]
+    assert argv_get[3:] == ["sh", "/tmp/out", "-o"]
 
-    argv_put = transfer.curl_argv("/tmp/in", "http://127.0.0.1:9/tok", True)
-    assert argv_put[3:] == ["sh", "/tmp/in", "-T", "http://127.0.0.1:9/tok"]
+    argv_put = transfer.curl_argv("/tmp/in", True)
+    assert argv_put[3:] == ["sh", "/tmp/in", "-T"]
 
     fake_curl = tmp_path / "curl"
     fake_curl.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
@@ -169,9 +174,9 @@ def test_curl_argv_posix_shape_and_non_root_exec(tmp_path):
 
     if os.geteuid() != 0:
         res_get = subprocess.run(argv_get, env=env, capture_output=True, text=True, check=True)
-        assert res_get.stdout.splitlines() == ["-sSf", "-o", "/tmp/out", "http://127.0.0.1:9/tok"]
+        assert res_get.stdout.splitlines() == ["-sSf", "-K", "-", "-o", "/tmp/out"]
         res_put = subprocess.run(argv_put, env=env, capture_output=True, text=True, check=True)
-        assert res_put.stdout.splitlines() == ["-sSf", "-T", "/tmp/in", "http://127.0.0.1:9/tok"]
+        assert res_put.stdout.splitlines() == ["-sSf", "-K", "-", "-T", "/tmp/in"]
 
 
 def test_curl_argv_posix_root_refuses_relative_and_user_symlinks(tmp_path):
@@ -191,7 +196,7 @@ def test_curl_argv_posix_root_refuses_relative_and_user_symlinks(tmp_path):
         (bin_dir / name).chmod(0o755)
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
 
-    rel = subprocess.run(transfer.curl_argv("rel/file", "http://h/x", False), env=env, capture_output=True, text=True)
+    rel = subprocess.run(transfer.curl_argv("rel/file", False), env=env, capture_output=True, text=True)
     assert rel.returncode == 64
 
     target = tmp_path / "real.txt"
@@ -199,10 +204,10 @@ def test_curl_argv_posix_root_refuses_relative_and_user_symlinks(tmp_path):
     link = tmp_path / "sym"
     link.symlink_to(target)
     if os.geteuid() != 0:
-        sym = subprocess.run(transfer.curl_argv(str(link), "http://h/x", False), env=env, capture_output=True, text=True)
+        sym = subprocess.run(transfer.curl_argv(str(link), False), env=env, capture_output=True, text=True)
         assert sym.returncode == 65
         dropped = subprocess.run(
-            transfer.curl_argv(str(target), "http://h/x", False), env=env, capture_output=True, text=True, check=True
+            transfer.curl_argv(str(target), False), env=env, capture_output=True, text=True, check=True
         )
         assert f"--reuid={os.geteuid()}" in dropped.stdout
 

@@ -260,16 +260,16 @@ async def vm_snapshot(vm: str, action: str, name: str = "") -> str:
 
 @mcp.tool()
 async def vm_enable_qmp(vm: str) -> str:
-    """Adds the loopback QMP argument that screenshots and input need. The VM must be stopped;
-    start it again afterwards."""
+    """Configures the private unix-socket QMP argument that screenshots and input need (replaces
+    older TCP QMP arguments). The VM must be stopped; start or restart it afterwards."""
     v = await _run(utm.find, vm)
-    arg = qmp.qemu_arg(v.id)
     if v.backend != "qemu":
         raise utm.UtmError("QMP needs a QEMU-backend VM; Apple Virtualization VMs have no QEMU monitor")
+    arg = qmp.qemu_arg(v.id)
     if v.status != "stopped":
         raise utm.UtmError(f"stop the VM first (it is {v.status}); UTM only edits stopped VMs. Argument: {arg}")
-    added = await _run(utm.add_qemu_arg, vm, arg)
-    return f"{'added' if added else 'already present'}: {arg}"
+    result = await _run(utm.set_qmp_arg, vm, arg)
+    return f"{result}: {arg}"
 
 
 for _tool in desktop.TOOLS + ops.TOOLS:
