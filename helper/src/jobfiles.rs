@@ -34,11 +34,17 @@ fn check_dir(dir: &Path, expected_uid: u32) -> Res<()> {
     }
     let meta = fs::symlink_metadata(dir)
         .map_err(|e| fail(format!("cannot inspect the jobs folder: {e}")))?;
-    if !meta.file_type().is_dir() || meta.uid() != expected_uid || (meta.mode() & 0o077) != 0 {
+    if !meta.file_type().is_dir() || meta.uid() != expected_uid || (meta.mode() & 0o022) != 0 {
         return Err(fail(format!(
             "jobs folder {} is not a private folder owned by the helper user; remove it",
             dir.display()
         )));
+    }
+    // Older installs made it 0755: nobody else could write into it, so tightening is safe.
+    if meta.mode() & 0o077 != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| fail(format!("cannot make the jobs folder private: {e}")))?;
     }
     Ok(())
 }
@@ -267,8 +273,11 @@ mod tests {
             .unwrap()
             .contains("not a private folder owned by the helper user"));
 
-        // Permissive mode fails.
+        // A readable-only folder of ours is tightened; a writable-by-others one fails.
         fs::set_permissions(&fresh, fs::Permissions::from_mode(0o755)).unwrap();
+        check_dir(&fresh, my_uid).unwrap();
+        assert_eq!(fs::symlink_metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+        fs::set_permissions(&fresh, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(check_dir(&fresh, my_uid).is_err());
 
         // Symlink to a valid private dir fails.
