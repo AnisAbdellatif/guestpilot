@@ -11,6 +11,16 @@ import shlex
 import subprocess
 import time
 from dataclasses import dataclass
+from pathlib import Path
+
+STATE_DIR = Path(os.environ.get("UTM_MCP_STATE") or Path.home() / ".local/state/utm-mcp")
+
+
+def state_dir() -> Path:
+    """Host-side state (helper cert pins, ssh known_hosts, signing keychain), private to the user."""
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return STATE_DIR
+
 
 SEP = "\x1f"  # ASCII unit separator: never appears in VM names or command output in practice
 
