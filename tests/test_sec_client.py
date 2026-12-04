@@ -1,12 +1,19 @@
 import asyncio
+import hashlib
 import json
 import socket
+import ssl
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from utm_mcp import guest, ops, server, utm
+
+_CERT = Path(__file__).parent / "fixtures" / "helper-cert.pem"
+_KEY = Path(__file__).parent / "fixtures" / "helper-key.pem"
+_FP = hashlib.sha256(ssl.PEM_cert_to_DER_cert(_CERT.read_text())).hexdigest()
 
 
 def _read_request(conn: socket.socket) -> bytes:
@@ -22,11 +29,13 @@ def _read_request(conn: socket.socket) -> bytes:
 
 @pytest.fixture
 def raw_server(monkeypatch):
-    """Tiny raw-socket server on 127.0.0.1:0 with pluggable per-connection handler."""
+    """Tiny raw-socket TLS server on 127.0.0.1:0 with pluggable per-connection handler."""
     srv = socket.socket()
     srv.bind(("127.0.0.1", 0))
     srv.listen(8)
     port = srv.getsockname()[1]
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(_CERT), str(_KEY))
     stop = threading.Event()
     state = {"handler": lambda conn, stop: conn.close(), "requests": 0}
 
@@ -43,22 +52,26 @@ def raw_server(monkeypatch):
             h = state["handler"]
 
             def run(c=conn, fn=h):
+                tls = None
                 try:
-                    fn(c, stop)
+                    tls = ctx.wrap_socket(c, server_side=True)
+                    fn(tls, stop)
                 except OSError:
                     pass
                 finally:
-                    try:
-                        c.close()
-                    except OSError:
-                        pass
+                    for s in (tls, c):
+                        if s is not None:
+                            try:
+                                s.close()
+                            except OSError:
+                                pass
 
             threading.Thread(target=run, daemon=True).start()
 
     t = threading.Thread(target=accept_loop, daemon=True)
     t.start()
     monkeypatch.setattr(guest, "PORT", port)
-    monkeypatch.setattr(guest, "_connect", lambda vm: ("127.0.0.1", "tok"))
+    monkeypatch.setattr(guest, "_connect", lambda vm: ("127.0.0.1", "tok", _FP))
     guest._conn.clear()
     try:
         yield port, state
@@ -280,14 +293,14 @@ def test_invalid_json_200_and_cutoff_raise_helper_error(raw_server):
 
 def test_forget_and_lifecycle_clear_resolved_vm_id(monkeypatch):
     guest._conn.clear()
-    guest._conn["uuid-1"] = ("10.0.0.5", "tok1")
-    guest._conn["uuid-2"] = ("10.0.0.6", "tok2")
+    guest._conn["uuid-1"] = ("10.0.0.5", "tok1", "fp1")
+    guest._conn["uuid-2"] = ("10.0.0.6", "tok2", "fp2")
     guest.forget("uuid-1")
     guest.forget("missing")
     assert "uuid-1" not in guest._conn and "uuid-2" in guest._conn
 
-    guest._conn["uuid-1"] = ("10.0.0.5", "tok1")
-    guest._conn["my-vm"] = ("10.0.0.9", "other")
+    guest._conn["uuid-1"] = ("10.0.0.5", "tok1", "fp1")
+    guest._conn["my-vm"] = ("10.0.0.9", "other", "fp9")
     monkeypatch.setattr(guest, "is_mac", lambda vm: False)
     monkeypatch.setattr(guest, "is_windows", lambda vm: False)
     monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=60: utm.ExecResult(0, "", "", False))
@@ -306,15 +319,15 @@ def test_forget_and_lifecycle_clear_resolved_vm_id(monkeypatch):
     monkeypatch.setattr(utm, "stop", lambda vm, method="request": None)
     monkeypatch.setattr(utm, "snapshots", lambda vm, action, name="": "")
 
-    guest._conn["uuid-2"] = ("10.0.0.6", "tok2")
+    guest._conn["uuid-2"] = ("10.0.0.6", "tok2", "fp2")
     asyncio.run(server.vm_start("box", wait_for_agent=False))
     assert "uuid-2" not in guest._conn
 
-    guest._conn["uuid-2"] = ("10.0.0.6", "tok2")
+    guest._conn["uuid-2"] = ("10.0.0.6", "tok2", "fp2")
     asyncio.run(server.vm_stop("box"))
     assert "uuid-2" not in guest._conn
 
-    guest._conn["uuid-2"] = ("10.0.0.6", "tok2")
+    guest._conn["uuid-2"] = ("10.0.0.6", "tok2", "fp2")
     asyncio.run(server.vm_snapshot("box", "list"))
     assert "uuid-2" in guest._conn
 

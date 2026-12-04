@@ -1,11 +1,18 @@
 import asyncio
+import hashlib
 import http.server
 import json
+import ssl
 import threading
+from pathlib import Path
 
 import pytest
 
 from utm_mcp import guest, qmp, server, utm
+
+_CERT = Path(__file__).parent / "fixtures" / "helper-cert.pem"
+_KEY = Path(__file__).parent / "fixtures" / "helper-key.pem"
+_FP = hashlib.sha256(ssl.PEM_cert_to_DER_cert(_CERT.read_text())).hexdigest()
 
 
 @pytest.fixture
@@ -40,12 +47,15 @@ def fake_helper(monkeypatch):
             pass
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(_CERT), str(_KEY))
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     monkeypatch.setattr(guest, "PORT", srv.server_port)
 
     def connect(vm):
         state["connects"] += 1
-        return "127.0.0.1", state["token"]
+        return "127.0.0.1", state["token"], _FP
 
     monkeypatch.setattr(guest, "_connect", connect)
     guest._conn.clear()
@@ -76,7 +86,7 @@ def test_401_drops_the_cache_and_retries_once_with_a_fresh_token(fake_helper):
 
 
 def test_persistent_401_is_an_error(fake_helper, monkeypatch):
-    monkeypatch.setattr(guest, "_connect", lambda vm: ("127.0.0.1", "wrong"))
+    monkeypatch.setattr(guest, "_connect", lambda vm: ("127.0.0.1", "wrong", _FP))
     with pytest.raises(utm.UtmError, match="401.*unauthorized"):
         guest.call("vm", "GET", "/info")
 
@@ -87,7 +97,7 @@ def test_error_replies_keep_their_details(fake_helper):
 
 
 def test_connection_refused_says_to_install_the_helper(monkeypatch):
-    monkeypatch.setattr(guest, "_connect", lambda vm: ("127.0.0.1", "t"))
+    monkeypatch.setattr(guest, "_connect", lambda vm: ("127.0.0.1", "t", _FP))
     monkeypatch.setattr(guest, "PORT", 1)
     guest._conn.clear()
     with pytest.raises(utm.UtmError, match="vm_helper_install"):

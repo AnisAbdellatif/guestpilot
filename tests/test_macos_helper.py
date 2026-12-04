@@ -1,8 +1,13 @@
 import hashlib
+import ssl
+from pathlib import Path
 
 import pytest
 
-from utm_mcp import guest, transfer, utm
+from utm_mcp import guest, macsign, transfer, utm
+
+_FIXTURE_CERT = (Path(__file__).parent / "fixtures" / "helper-cert.pem").read_text()
+_FIXTURE_FP = hashlib.sha256(ssl.PEM_cert_to_DER_cert(_FIXTURE_CERT)).hexdigest()
 
 
 @pytest.fixture
@@ -15,15 +20,22 @@ def mac(monkeypatch, tmp_path):
             return utm.ExecResult(0, seen["machine"], "", False)
         if argv[:2] == ["sh", "-c"] and "printf" in argv[2]:
             return utm.ExecResult(0, "/Users/macos", "", False)
+        if argv[:2] == ["sh", "-c"] and "/token" in argv[2]:
+            return utm.ExecResult(0, "tok\n", "", False)
+        if argv[:2] == ["sh", "-c"] and "/cert.pem" in argv[2]:
+            return utm.ExecResult(0, _FIXTURE_CERT, "", False)
         if argv[0] == "shasum":
             return utm.ExecResult(0, f"{hashlib.sha256(b'macho').hexdigest()}  {argv[2]}\n", "", False)
         return utm.ExecResult(0, "ok\n", "", False)
 
     for name in ("utm-helper-macos-arm64", "utm-helper-macos-x64"):
         (tmp_path / name).write_bytes(b"macho")
+    monkeypatch.setattr(utm, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("uuid-mac", vm, "started", "apple"))
     monkeypatch.setattr(utm, "execute", execute)
     monkeypatch.setattr(guest, "is_mac", lambda vm: True)
     monkeypatch.setattr(guest, "BIN", tmp_path)
+    monkeypatch.setattr(macsign, "signed_copy", lambda src: src)
     monkeypatch.setattr(transfer, "transfer", lambda vm, local, path, upload: seen["pushed"].append((local.name, path, upload)))
     monkeypatch.setattr(guest, "call", lambda vm, method, path, **k: {"version": "0.5.0", "user": "macos", "session": "active"})
     return seen
@@ -48,9 +60,13 @@ def test_install_rejects_other_architectures(mac):
 
 
 def test_connect_reads_the_token_from_the_users_library(mac, monkeypatch):
+    guest._set_pin("uuid-mac", _FIXTURE_FP)
     monkeypatch.setattr(transfer, "guest_ipv4", lambda vm: "10.0.0.5")
-    assert guest._connect("vm")[0] == "10.0.0.5"
-    assert mac["argv"] == [["sh", "-c", 'cat "$HOME/Library/Application Support/utm-mcp/token"']]
+    assert guest._connect("vm") == ("10.0.0.5", "tok", _FIXTURE_FP)
+    assert mac["argv"] == [
+        ["sh", "-c", 'cat "$HOME/Library/Application Support/utm-mcp/token"'],
+        ["sh", "-c", 'cat "$HOME/Library/Application Support/utm-mcp/cert.pem"'],
+    ]
 
 
 def test_ssh_needs_a_user(monkeypatch):

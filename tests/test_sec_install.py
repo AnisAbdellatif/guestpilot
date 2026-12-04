@@ -1,12 +1,17 @@
 import hashlib
 import re
+from pathlib import Path
 
 import pytest
 
-from utm_mcp import guest, transfer, utm
+from utm_mcp import guest, macsign, transfer, utm
+
+_FIXTURE_CERT = (Path(__file__).parent / "fixtures" / "helper-cert.pem").read_text()
 
 
 def test_windows_install_generates_token_in_guest_not_argv(monkeypatch, tmp_path):
+    monkeypatch.setattr(utm, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("uuid-win", vm, "started", "qemu"))
     exe = tmp_path / "utm-helper-arm64.exe"
     exe.write_bytes(b"pe")
     scripts = []
@@ -17,9 +22,15 @@ def test_windows_install_generates_token_in_guest_not_argv(monkeypatch, tmp_path
             return "12"
         return "ok"
 
+    def fake_exec(vm, argv, timeout=15):
+        if argv[-1].endswith("token"):
+            return utm.ExecResult(0, "tok1\n", "", False)
+        return utm.ExecResult(0, _FIXTURE_CERT, "", False)
+
     monkeypatch.setattr(guest, "is_mac", lambda vm: False)
     monkeypatch.setattr(guest, "is_windows", lambda vm: True)
     monkeypatch.setattr(guest, "_ps", fake_ps)
+    monkeypatch.setattr(utm, "execute", fake_exec)
     monkeypatch.setattr(guest, "binary", lambda name: exe)
     monkeypatch.setattr(transfer, "transfer", lambda *a, **k: 2)
     monkeypatch.setattr(guest, "_verify_binary", lambda *a, **k: None)
@@ -123,13 +134,22 @@ def test_verify_binary_mismatch_or_error_deletes_and_raises(monkeypatch, tmp_pat
 
 @pytest.mark.parametrize("os_kind", ["windows", "linux", "macos"])
 def test_installers_verify_after_transfer_and_before_start(monkeypatch, tmp_path, os_kind):
+    monkeypatch.setattr(utm, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("uuid-1", vm, "started", "apple" if os_kind == "macos" else "qemu"))
     exe = tmp_path / "helper"
     exe.write_bytes(b"bin")
+    signed_copy_path = tmp_path / "helper.signed"
     events = []
+
+    def fake_signed_copy(src):
+        events.append("sign")
+        signed_copy_path.write_bytes(src.read_bytes())
+        return signed_copy_path
 
     monkeypatch.setattr(guest, "is_mac", lambda vm: os_kind == "macos")
     monkeypatch.setattr(guest, "is_windows", lambda vm: os_kind == "windows")
     monkeypatch.setattr(guest, "binary", lambda name: exe)
+    monkeypatch.setattr(macsign, "signed_copy", fake_signed_copy)
     monkeypatch.setattr(transfer, "guest_ipv4", lambda vm: "10.0.0.5")
     monkeypatch.setattr(transfer, "host_ip_facing", lambda ip: "10.0.0.1")
     monkeypatch.setattr(guest, "_await_helper", lambda vm, who: events.append("await") or "ok")
@@ -151,9 +171,7 @@ def test_installers_verify_after_transfer_and_before_start(monkeypatch, tmp_path
         return "ok"
 
     def fake_sh(vm, script, what):
-        if "signing" in what:
-            events.append("sign")
-        elif "starting" in what:
+        if "starting" in what:
             events.append("start")
         else:
             events.append(what)
@@ -163,6 +181,10 @@ def test_installers_verify_after_transfer_and_before_start(monkeypatch, tmp_path
             return utm.ExecResult(0, "aarch64\n" if os_kind == "linux" else "arm64\n", "", False)
         if argv[:2] == ["sh", "-c"] and "printf" in argv[2]:
             return utm.ExecResult(0, "/Users/macos", "", False)
+        if argv[-1].endswith("token") or (argv[0] == "sh" and "token" in argv[2]):
+            return utm.ExecResult(0, "tok1\n", "", False)
+        if argv[-1].endswith("cert.pem") or (argv[0] == "sh" and "cert.pem" in argv[2]):
+            return utm.ExecResult(0, _FIXTURE_CERT, "", False)
         return utm.ExecResult(0, "ok\n", "", False)
 
     monkeypatch.setattr(transfer, "transfer", fake_transfer)
@@ -178,18 +200,26 @@ def test_installers_verify_after_transfer_and_before_start(monkeypatch, tmp_path
     assert v_idx == t_idx + 1
     assert v_idx < s_idx
     if os_kind == "macos":
-        assert v_idx < events.index("sign") < s_idx
+        assert events.index("sign") < t_idx
+        assert not signed_copy_path.exists()
 
 
 @pytest.mark.parametrize("os_kind", ["windows", "linux", "macos"])
 def test_installers_do_not_start_when_verify_fails(monkeypatch, tmp_path, os_kind):
+    monkeypatch.setattr(utm, "STATE_DIR", tmp_path / "state")
     exe = tmp_path / "helper"
     exe.write_bytes(b"bin")
+    signed_copy_path = tmp_path / "helper.signed"
     started_or_signed = []
+
+    def fake_signed_copy(src):
+        signed_copy_path.write_bytes(src.read_bytes())
+        return signed_copy_path
 
     monkeypatch.setattr(guest, "is_mac", lambda vm: os_kind == "macos")
     monkeypatch.setattr(guest, "is_windows", lambda vm: os_kind == "windows")
     monkeypatch.setattr(guest, "binary", lambda name: exe)
+    monkeypatch.setattr(macsign, "signed_copy", fake_signed_copy)
     monkeypatch.setattr(transfer, "transfer", lambda *a, **k: 3)
 
     def fake_ps(vm, script, timeout=30):
@@ -221,3 +251,4 @@ def test_installers_do_not_start_when_verify_fails(monkeypatch, tmp_path, os_kin
     with pytest.raises(utm.UtmError, match="SHA-256 mismatch"):
         guest.install_helper("vm")
     assert started_or_signed == []
+    assert not signed_copy_path.exists()
