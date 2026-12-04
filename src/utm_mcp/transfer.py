@@ -13,7 +13,7 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 
-from . import utm
+from . import vms
 
 
 def host_ip_facing(guest_ip: str) -> str:
@@ -25,9 +25,9 @@ def host_ip_facing(guest_ip: str) -> str:
 
 def guest_ipv4(vm: str) -> str:
     """The guest's first IPv4 address (asks the guest agent)."""
-    ip = next((ip for ip in utm.ips(vm) if ipaddress.ip_address(ip).version == 4), None)
+    ip = next((ip for ip in vms.ips(vm) if ipaddress.ip_address(ip).version == 4), None)
     if ip is None:
-        raise utm.UtmError("the guest reports no IPv4 address")
+        raise vms.VmError("the guest reports no IPv4 address")
     return ip
 
 
@@ -84,13 +84,13 @@ def serve_once(bind_ip: str, local: Path, upload: bool, run_guest: Callable[[str
 def transfer(vm: str, local: Path, guest_path: str, upload: bool) -> int:
     """Copies `local` to `guest_path` (or the reverse when `upload`) through a one-shot server
     and the guest's curl; returns the file size."""
-    result: list[utm.ExecResult] = []
+    result: list[vms.ExecResult] = []
 
     def guest_side(url: str) -> None:
-        result.append(utm.execute(vm, curl_argv(guest_path, url, upload), 3600))
+        result.append(vms.execute(vm, curl_argv(guest_path, url, upload), 3600))
 
     serve_once(host_ip_facing(guest_ipv4(vm)), local, upload, guest_side)
     r = result[0]
     if r.exit_code != 0:
-        raise utm.UtmError(f"guest curl failed (exit {r.exit_code}): {r.stderr.strip() or r.stdout.strip()}")
+        raise vms.VmError(f"guest curl failed (exit {r.exit_code}): {r.stderr.strip() or r.stdout.strip()}")
     return local.stat().st_size

@@ -111,6 +111,26 @@ guest agent or QEMU monitor.
 The QMP and QEMUHelper-container findings come from
 [vintage-utm-mcp](https://github.com/cesarse/vintage-utm-mcp).
 
+## libvirt (local or remote)
+
+Unverified against a real libvirt host: the code is tested with a fake `virsh` only.
+
+Set `UTM_MCP_LIBVIRT` to one or more comma-separated libvirt URIs; their VMs then appear in `vm_list`
+next to UTM's (UTM is only used on a Mac with UTM installed). `virsh` (and `ssh` for remote hosts) must be on `PATH`.
+
+```sh
+UTM_MCP_LIBVIRT=qemu+ssh://ts-homeserver/system
+```
+
+- The guest needs `qemu-guest-agent` and an `org.qemu.guest_agent.0` channel; exec, IPs, push and pull go through it.
+- QMP needs no setup (`vm_enable_qmp` says so): screenshots and input use libvirt's monitor passthrough.
+  Screenshots need a display libvirt can capture (PPM from VNC/QEMU; PNG from SPICE is passed through).
+- A VM is `name` or UUID. If two backends have the same name, use `name@host` (`web@ts-homeserver`, `web@utm`;
+  a URI without a host is `local`).
+- `vm_push` / `vm_pull` move bytes through the agent: megabytes per second, so use scp for big files.
+- The guest helper is reached through an SSH forward (`ssh -L`) from this Mac to the guest's address as the
+  libvirt host sees it; forwards live for the life of the server. `vm_helper_install` is not adapted to libvirt guests.
+
 ## Gotchas
 
 - `vm_exec` runs as the guest agent's user: SYSTEM on Windows (session 0, no desktop), root

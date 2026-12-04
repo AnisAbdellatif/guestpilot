@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import keys, transfer, utm
+from . import keys, transfer, vms
 
 PORT = 47123
 DIR = r"C:\ProgramData\utm-mcp"
@@ -184,28 +184,29 @@ if (Test-Path '{dir}') {{ 'dir still there' }} else {{ 'ok' }}
 _cache: dict[str, tuple[float, str, str]] = {}  # VM -> (time, layout, how it was found)
 CACHE_SECS = 60  # shortcut: a layout switch in the guest shows up within a minute; vm_layout refreshes
 _conn: dict[str, tuple[str, str]] = {}  # VM -> (guest IPv4, helper token)
+_ep: dict[str, tuple[str, str, int]] = {}  # VM -> (guest IPv4, host, port) to connect to; kept so a libvirt VM's tunnel lookup is not repeated per call
 
 
 def _ps(vm: str, script: str, timeout: float = 30) -> str:
-    r = utm.execute(vm, ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], timeout)
+    r = vms.execute(vm, ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], timeout)
     if r.exit_code != 0:
-        raise utm.UtmError(f"guest powershell failed (exit {r.exit_code}): {(r.stderr or r.stdout).strip()}")
+        raise vms.VmError(f"guest powershell failed (exit {r.exit_code}): {(r.stderr or r.stdout).strip()}")
     return r.stdout.strip()
 
 
 def is_windows(vm: str) -> bool:
     try:
-        r = utm.execute(vm, ["cmd.exe", "/c", "ver"], 15)
+        r = vms.execute(vm, ["cmd.exe", "/c", "ver"], 15)
         return r.exit_code == 0 and "Windows" in r.stdout
-    except utm.UtmError:
+    except vms.VmError:
         return False
 
 
 def is_mac(vm: str) -> bool:
-    return utm.find(vm).backend == "apple"  # shortcut: Apple Virtualization guests are macOS here (Linux on it would need a uname check)
+    return vms.find(vm).backend == "apple"  # shortcut: Apple Virtualization guests are macOS here (Linux on it would need a uname check)
 
 
-class HelperError(utm.UtmError):
+class HelperError(vms.VmError):
     """A failed helper request; `code` is the HTTP status, None when the helper couldn't be reached."""
 
     def __init__(self, message: str, code: int | None = None):
@@ -218,7 +219,7 @@ def _connect(vm: str) -> tuple[str, str]:
         argv = ["sh", "-c", f'cat "{MAC_DIR}/token"']
     else:
         argv = ["cmd.exe", "/c", "type", DIR + r"\token"] if is_windows(vm) else ["cat", LINUX_DIR + "/token"]
-    r = utm.execute(vm, argv, 15)
+    r = vms.execute(vm, argv, 15)
     if r.exit_code != 0 or not r.stdout.strip():
         raise HelperError("helper not installed: call vm_helper_install")
     return transfer.guest_ipv4(vm), r.stdout.strip()
@@ -243,7 +244,10 @@ def call_with_headers(
         if vm not in _conn:
             _conn[vm] = _connect(vm)
         ip, token = _conn[vm]
-        url = f"http://{ip}:{PORT}{path}" + (f"?{urllib.parse.urlencode(query)}" if query else "")
+        if vm not in _ep or _ep[vm][0] != ip:
+            _ep[vm] = (ip, *vms.endpoint(vm, ip, PORT))
+        _, host, port = _ep[vm]
+        url = f"http://{host}:{port}{path}" + (f"?{urllib.parse.urlencode(query)}" if query else "")
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(url, data, {"Authorization": f"Bearer {token}"}, method=method)
         try:
@@ -256,6 +260,7 @@ def call_with_headers(
             _conn.pop(vm, None)
         except urllib.error.URLError as e:
             _conn.pop(vm, None)
+            _ep.pop(vm, None)
             if isinstance(e.reason, TimeoutError):
                 raise HelperError(f"helper did not answer within {timeout:.0f}s") from None
             if attempt:
@@ -275,16 +280,16 @@ def _await_helper(vm: str, who: str) -> str:
         try:
             info = call(vm, "GET", "/info", timeout=3)
             return f"installed: helper {info['version']} as {who}, user {info['user'] or '(none)'}, session {info['session']}"
-        except utm.UtmError as e:
+        except vms.VmError as e:
             if time.monotonic() > deadline:
-                raise utm.UtmError(f"helper installed but did not answer on port {PORT}: {e}") from None
+                raise vms.VmError(f"helper installed but did not answer on port {PORT}: {e}") from None
             time.sleep(1)
 
 
 def _sh(vm: str, script: str, what: str) -> None:
-    r = utm.execute(vm, ["/bin/sh", "-c", script], 60)
+    r = vms.execute(vm, ["/bin/sh", "-c", script], 60)
     if r.exit_code != 0 or r.stdout.strip() != "ok":
-        raise utm.UtmError(f"{what} failed (exit {r.exit_code}): {(r.stderr or r.stdout).strip()[:200]!r}")
+        raise vms.VmError(f"{what} failed (exit {r.exit_code}): {(r.stderr or r.stdout).strip()[:200]!r}")
 
 
 def _download(url: str) -> bytes:
@@ -302,9 +307,9 @@ def binary(name: str) -> Path:
         sums = {l.split()[-1].lstrip("*"): l.split()[0] for l in _download(f"{base}/SHA256SUMS").decode().splitlines() if l.strip()}
         data = _download(f"{base}/{name}")
     except (OSError, ValueError, importlib.metadata.PackageNotFoundError) as e:
-        raise utm.UtmError(f"{name} is missing and the release download failed ({e}): run scripts/build_helper.sh") from None
+        raise vms.VmError(f"{name} is missing and the release download failed ({e}): run scripts/build_helper.sh") from None
     if hashlib.sha256(data).hexdigest() != sums.get(name):
-        raise utm.UtmError(f"{name}: SHA256 does not match SHA256SUMS in the release; run scripts/build_helper.sh")
+        raise vms.VmError(f"{name}: SHA256 does not match SHA256SUMS in the release; run scripts/build_helper.sh")
     BIN.mkdir(parents=True, exist_ok=True)
     part = exe.with_name(name + ".part")
     part.write_bytes(data)
@@ -319,21 +324,21 @@ def uninstall_helper(vm: str) -> str:
     elif is_windows(vm):
         out = _ps(vm, _UNINSTALL.format(dir=DIR, task=TASK), 60)
         if out != "ok":
-            raise utm.UtmError(f"uninstall failed: {out[:200]!r}")
+            raise vms.VmError(f"uninstall failed: {out[:200]!r}")
     else:
         _sh(vm, _LINUX_UNINSTALL.format(dir=LINUX_DIR, unit=UNIT, port=PORT), "uninstall")
     return "uninstalled: helper stopped, task/unit/agent, firewall rule and files removed"
 
 
 def _install_linux(vm: str) -> str:
-    machine = utm.execute(vm, ["uname", "-m"], 15).stdout.strip()
+    machine = vms.execute(vm, ["uname", "-m"], 15).stdout.strip()
     arch = {"aarch64": "arm64", "x86_64": "x64"}.get(machine)
     if arch is None:
-        raise utm.UtmError(f"unsupported guest architecture {machine!r}: aarch64 or x86_64 only")
+        raise vms.VmError(f"unsupported guest architecture {machine!r}: aarch64 or x86_64 only")
     exe = binary(f"utm-helper-linux-{arch}")
     _conn.pop(vm, None)
     _sh(vm, _LINUX_PREPARE.format(dir=LINUX_DIR, unit=UNIT), "preparing the guest")
-    transfer.transfer(vm, exe, LINUX_DIR + "/utm-helper", upload=False)
+    vms.transfer(vm, exe, LINUX_DIR + "/utm-helper", upload=False)
     _sh(vm, _LINUX_START.format(dir=LINUX_DIR, unit=UNIT), "starting the helper")
     host = transfer.host_ip_facing(transfer.guest_ipv4(vm))
     _sh(vm, _LINUX_FIREWALL.format(dir=LINUX_DIR, host=host, port=PORT), "opening the firewall")
@@ -341,14 +346,14 @@ def _install_linux(vm: str) -> str:
 
 
 def _install_macos(vm: str) -> str:
-    arch = {"arm64": "arm64", "x86_64": "x64"}.get(utm.execute(vm, ["uname", "-m"], 15).stdout.strip())
+    arch = {"arm64": "arm64", "x86_64": "x64"}.get(vms.execute(vm, ["uname", "-m"], 15).stdout.strip())
     if arch is None:
-        raise utm.UtmError("unsupported guest architecture: arm64 or x86_64 only")
+        raise vms.VmError("unsupported guest architecture: arm64 or x86_64 only")
     exe = binary(f"utm-helper-macos-{arch}")
     _conn.pop(vm, None)
     _sh(vm, _MAC_PREPARE.format(dir=MAC_DIR, label=MAC_LABEL), "preparing the guest")
-    home = utm.execute(vm, ["sh", "-c", 'printf %s "$HOME"'], 15).stdout.strip()
-    transfer.transfer(vm, exe, home + "/Library/Application Support/utm-mcp/utm-helper", upload=False)
+    home = vms.execute(vm, ["sh", "-c", 'printf %s "$HOME"'], 15).stdout.strip()
+    vms.transfer(vm, exe, home + "/Library/Application Support/utm-mcp/utm-helper", upload=False)
     _sh(vm, _MAC_SIGN.format(dir=MAC_DIR), "signing the helper")
     _sh(vm, _MAC_START.format(dir=MAC_DIR, label=MAC_LABEL), "starting the helper")
     return _await_helper(vm, "the user")
@@ -365,8 +370,8 @@ def install_helper(vm: str) -> str:
     _conn.pop(vm, None)
     out = _ps(vm, _PREPARE.format(dir=DIR, task=TASK, token=secrets.token_hex(32)), 60)
     if out != "ok":
-        raise utm.UtmError(f"preparing the guest failed: {out[:200]!r}")
-    transfer.transfer(vm, exe, EXE, upload=False)
+        raise vms.VmError(f"preparing the guest failed: {out[:200]!r}")
+    vms.transfer(vm, exe, EXE, upload=False)
     _ps(vm, _START.format(port=PORT, exe=EXE, task=TASK), 60)
     return _await_helper(vm, "SYSTEM")
 
@@ -408,17 +413,17 @@ def detect(vm: str) -> tuple[str | None, str]:
     if is_windows(vm):
         try:
             raw = "hkl:" + call(vm, "GET", "/info")["hkl"]
-        except utm.UtmError:
+        except vms.VmError:
             raw = _ps(vm, _REGISTRY_LAYOUT)
     else:
         try:
             x = call(vm, "GET", "/info").get("xkb") or {}
-        except utm.UtmError:
+        except vms.VmError:
             x = {}
         if x.get("layout"):  # the live X11 layout, as the helper reads it
             raw = f"XKBLAYOUT={x['layout']}\nXKBVARIANT={x.get('variant') or ''}"
         else:
-            r = utm.execute(vm, ["/bin/sh", "-c", "localectl status 2>/dev/null; cat /etc/default/keyboard 2>/dev/null"], 15)
+            r = vms.execute(vm, ["/bin/sh", "-c", "localectl status 2>/dev/null; cat /etc/default/keyboard 2>/dev/null"], 15)
             raw = r.stdout.strip()
     return parse_native(raw), raw
 

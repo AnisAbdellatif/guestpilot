@@ -3,7 +3,7 @@ import base64
 
 import pytest
 
-from utm_mcp import guest, ops, utm
+from utm_mcp import guest, ops, utm, vms
 
 
 def decode(argv):
@@ -100,7 +100,7 @@ def guest_vm(monkeypatch):
         seen["argv"].append(argv)
         return seen.get("result", utm.ExecResult(0, "[]\n", "", False))
 
-    monkeypatch.setattr(utm, "execute", execute)
+    monkeypatch.setattr(vms, "execute", execute)
     monkeypatch.setattr(guest, "is_windows", lambda vm: seen.get("windows", True))
     return seen
 
@@ -233,7 +233,7 @@ def ready_world(monkeypatch, agent, windows=True, info=None):
             raise v
         return v
 
-    monkeypatch.setattr(utm, "ips", ips)
+    monkeypatch.setattr(vms, "ips", ips)
     monkeypatch.setattr(guest, "is_windows", lambda vm: windows)
     monkeypatch.setattr(ops, "_call", call)
     return clock
@@ -324,10 +324,10 @@ def test_reboot_powers_off_then_starts_from_the_host(monkeypatch):
     Clock(monkeypatch)
     calls, states = [], ["started", "started", "stopped"]
     monkeypatch.setattr(guest, "is_windows", lambda vm: False)
-    monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=60: calls.append(("exec", argv[-1])))
-    monkeypatch.setattr(utm, "find", lambda vm: type("V", (), {"status": states.pop(0)})())
-    monkeypatch.setattr(utm, "start", lambda vm: calls.append(("start",)))
-    monkeypatch.setattr(utm, "stop", lambda vm, m: calls.append(("stop", m)))
+    monkeypatch.setattr(vms, "execute", lambda vm, argv, timeout=60: calls.append(("exec", argv[-1])))
+    monkeypatch.setattr(vms, "find", lambda vm: type("V", (), {"status": states.pop(0)})())
+    monkeypatch.setattr(vms, "start", lambda vm: calls.append(("start",)))
+    monkeypatch.setattr(vms, "stop", lambda vm, m: calls.append(("stop", m)))
 
     async def ready(vm, timeout=180):
         return {"ready": True}
@@ -342,10 +342,10 @@ def test_reboot_forces_off_a_guest_that_hangs(monkeypatch):
     Clock(monkeypatch)
     calls = []
     monkeypatch.setattr(guest, "is_windows", lambda vm: True)
-    monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=60: calls.append(argv[0]))
-    monkeypatch.setattr(utm, "find", lambda vm: type("V", (), {"status": "stopped" if ("stop", "force") in calls else "started"})())
-    monkeypatch.setattr(utm, "start", lambda vm: calls.append("start"))
-    monkeypatch.setattr(utm, "stop", lambda vm, m: calls.append(("stop", m)))
+    monkeypatch.setattr(vms, "execute", lambda vm, argv, timeout=60: calls.append(argv[0]))
+    monkeypatch.setattr(vms, "find", lambda vm: type("V", (), {"status": "stopped" if ("stop", "force") in calls else "started"})())
+    monkeypatch.setattr(vms, "start", lambda vm: calls.append("start"))
+    monkeypatch.setattr(vms, "stop", lambda vm, m: calls.append(("stop", m)))
 
     async def ready(vm, timeout=180):
         return {"ready": True}
@@ -363,9 +363,9 @@ def test_reboot_ignores_the_agent_dropping_during_shutdown(monkeypatch):
     def execute(vm, argv, timeout=60):
         raise utm.UtmError("The virtual machine is not running.")
 
-    monkeypatch.setattr(utm, "execute", execute)
-    monkeypatch.setattr(utm, "find", lambda vm: type("V", (), {"status": "stopped"})())
-    monkeypatch.setattr(utm, "start", lambda vm: calls.append("start"))
+    monkeypatch.setattr(vms, "execute", execute)
+    monkeypatch.setattr(vms, "find", lambda vm: type("V", (), {"status": "stopped"})())
+    monkeypatch.setattr(vms, "start", lambda vm: calls.append("start"))
 
     async def ready(vm, timeout=180):
         return {"ready": True}

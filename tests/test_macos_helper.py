@@ -2,7 +2,7 @@ import subprocess
 
 import pytest
 
-from utm_mcp import guest, transfer, utm
+from utm_mcp import guest, transfer, utm, vms
 
 
 @pytest.fixture
@@ -19,10 +19,10 @@ def mac(monkeypatch, tmp_path):
 
     for name in ("utm-helper-macos-arm64", "utm-helper-macos-x64"):
         (tmp_path / name).write_bytes(b"macho")
-    monkeypatch.setattr(utm, "execute", execute)
+    monkeypatch.setattr(vms, "execute", execute)
     monkeypatch.setattr(guest, "is_mac", lambda vm: True)
     monkeypatch.setattr(guest, "BIN", tmp_path)
-    monkeypatch.setattr(transfer, "transfer", lambda vm, local, path, upload: seen["pushed"].append((local.name, path, upload)))
+    monkeypatch.setattr(vms, "transfer", lambda vm, local, path, upload: seen["pushed"].append((local.name, path, upload)))
     monkeypatch.setattr(guest, "call", lambda vm, method, path, **k: {"version": "0.5.0", "user": "macos", "session": "active"})
     return seen
 
@@ -80,7 +80,7 @@ def test_mac_input_goes_to_the_helper_not_qmp(monkeypatch):
     from utm_mcp import qmp, server
 
     calls = []
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("id1", vm, "started", "apple"))
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("id1", vm, "started", "apple"))
     monkeypatch.setattr(guest, "is_mac", lambda vm: True)
     monkeypatch.setattr(guest, "call", lambda vm, method, path, body=None, **k: calls.append((method, path, body)) or {"ok": True})
     monkeypatch.setattr(qmp, "send_keys", lambda *a: pytest.fail("QMP used"))

@@ -3,7 +3,7 @@ import urllib.error
 
 import pytest
 
-from utm_mcp import guest, transfer, utm
+from utm_mcp import guest, transfer, utm, vms
 
 
 @pytest.fixture
@@ -20,12 +20,12 @@ def linux(monkeypatch, tmp_path):
 
     for name in ("utm-helper-linux-arm64", "utm-helper-linux-x64"):
         (tmp_path / name).write_bytes(b"elf")
-    monkeypatch.setattr(utm, "execute", execute)
+    monkeypatch.setattr(vms, "execute", execute)
     monkeypatch.setattr(guest, "is_windows", lambda vm: False)
     monkeypatch.setattr(guest, "BIN", tmp_path)
     monkeypatch.setattr(transfer, "guest_ipv4", lambda vm: "10.0.0.5")
     monkeypatch.setattr(transfer, "host_ip_facing", lambda ip: "10.0.0.1")
-    monkeypatch.setattr(transfer, "transfer", lambda vm, local, path, upload: seen["pushed"].append((local.name, path, upload)))
+    monkeypatch.setattr(vms, "transfer", lambda vm, local, path, upload: seen["pushed"].append((local.name, path, upload)))
     monkeypatch.setattr(guest, "call", lambda vm, method, path, body=None, query=None, timeout=60: {"version": "0.4.0", "user": "xubuntu", "session": "active"})
     return seen
 
@@ -72,7 +72,7 @@ def test_install_needs_the_built_binary(linux, monkeypatch, tmp_path):
 
 
 def test_install_reports_a_failing_prepare(linux, monkeypatch):
-    monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=60: utm.ExecResult(0 if argv[0] == "uname" else 1, "aarch64" if argv[0] == "uname" else "", "mkdir: denied", False))
+    monkeypatch.setattr(vms, "execute", lambda vm, argv, timeout=60: utm.ExecResult(0 if argv[0] == "uname" else 1, "aarch64" if argv[0] == "uname" else "", "mkdir: denied", False))
     with pytest.raises(utm.UtmError, match="preparing the guest failed"):
         guest.install_helper("vm")
 
@@ -159,7 +159,7 @@ def test_uninstall_windows_removes_task_rule_and_folder(linux, monkeypatch):
 
 
 def test_uninstall_failure_is_reported(linux, monkeypatch):
-    monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=60: utm.ExecResult(1, "", "boom", False))
+    monkeypatch.setattr(vms, "execute", lambda vm, argv, timeout=60: utm.ExecResult(1, "", "boom", False))
     with pytest.raises(utm.UtmError, match="uninstall failed"):
         guest.uninstall_helper("vm")
 
@@ -173,5 +173,5 @@ def test_detect_prefers_the_helper_xkb(linux, monkeypatch, xkb, expected):
 
 def test_detect_falls_back_to_localectl_without_xkb(linux, monkeypatch):
     monkeypatch.setattr(guest, "call", lambda vm, method, path, **k: {})
-    monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=60: utm.ExecResult(0, "X11 Layout: fr\n", "", False))
+    monkeypatch.setattr(vms, "execute", lambda vm, argv, timeout=60: utm.ExecResult(0, "X11 Layout: fr\n", "", False))
     assert guest.detect("vm")[0] == "fr"

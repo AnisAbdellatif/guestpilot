@@ -13,6 +13,8 @@ import uuid
 import zlib
 from pathlib import Path
 
+from . import vms
+
 PORT_BASE = 4700
 PORT_RANGE = 200
 # QEMU runs in the QEMUHelper XPC service and may only write inside its own container.
@@ -20,6 +22,7 @@ EXCHANGE = Path.home() / "Library/Containers/com.utmapp.QEMUHelper/Data/Document
 # QEMU applies keys at ~50 ms per combo on a TCG guest; the QMP reply comes before that.
 # shortcut: fixed estimate, a slower guest still lags behind (raise it if typed text trails the reply)
 DRAIN_PER_COMBO = 0.06
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 ABS_MAX = 0x7FFF  # QMP absolute axes run 0..32767 across the screen
 
 
@@ -36,13 +39,18 @@ def qemu_arg(vm_id: str) -> str:
     return f"-qmp tcp:127.0.0.1:{port(vm_id)},server,nowait"
 
 
-def execute(vm_id: str, command: str, arguments: dict | None = None, timeout: float = 15) -> object:
+def execute(vm_id: str, command: str, arguments: dict | None = None) -> object:
     """Runs one QMP command and returns its `return` value."""
-    return run(vm_id, [(command, arguments or {})], timeout)
+    return run(vm_id, [(command, arguments or {})])
 
 
-def run(vm_id: str, commands: list[tuple[str, dict]], timeout: float = 15) -> object:
-    """Runs commands in one QMP session (QEMU serves one client at a time); returns the last reply."""
+def run(vm_id: str, commands: list[tuple[str, dict]]) -> object:
+    """Runs commands in one QMP session on whichever backend owns the VM; returns the last reply."""
+    return vms.qmp_run(vm_id, commands)
+
+
+def _socket_run(vm_id: str, commands: list[tuple[str, dict]], timeout: float = 15) -> object:
+    """UTM's transport: one loopback TCP session (QEMU serves one client at a time)."""
     try:
         sock = socket.create_connection(("127.0.0.1", port(vm_id)), timeout=timeout)
     except OSError as e:
@@ -74,6 +82,12 @@ def _read_reply(f) -> object:
 
 def screenshot(vm_id: str) -> bytes:
     """PNG of the guest's framebuffer at its native resolution."""
+    data = vms.screenshot_ppm(vm_id)
+    return data if data.startswith(PNG_SIGNATURE) else ppm_to_png(data)  # libvirt on SPICE may hand back PNG
+
+
+def _screendump_ppm(vm_id: str) -> bytes:
+    """UTM's screenshot: QEMU writes the PPM into the QEMUHelper container and we read it back."""
     try:
         EXCHANGE.mkdir(parents=True, exist_ok=True)
     except PermissionError as e:
@@ -84,8 +98,8 @@ def screenshot(vm_id: str) -> bytes:
     path = EXCHANGE / f"{uuid.uuid4().hex}.png"
     try:
         # UTM's QEMU is built without libpng ("Enable PNG support with libpng"), so ask for PPM
-        execute(vm_id, "screendump", {"filename": str(path), "format": "ppm"})
-        return ppm_to_png(path.read_bytes())
+        _socket_run(vm_id, [("screendump", {"filename": str(path), "format": "ppm"})])
+        return path.read_bytes()
     finally:
         path.unlink(missing_ok=True)
 

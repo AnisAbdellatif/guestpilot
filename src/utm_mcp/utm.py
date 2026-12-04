@@ -8,7 +8,9 @@ Arguments travel as argv, never interpolated into the script, so no quoting issu
 import os
 import shlex
 import subprocess
-from dataclasses import dataclass
+from pathlib import Path
+
+from .vms import ExecResult, Vm, VmError, check_snapshot, check_stop  # noqa: F401  (re-exported: callers and tests still say utm.Vm)
 
 SEP = "\x1f"  # ASCII unit separator: never appears in VM names or command output in practice
 
@@ -141,24 +143,7 @@ end run
 """
 
 
-class UtmError(RuntimeError):
-    pass
-
-
-@dataclass
-class Vm:
-    id: str
-    name: str
-    status: str
-    backend: str
-
-
-@dataclass
-class ExecResult:
-    exit_code: int | None
-    stdout: str
-    stderr: str
-    timed_out: bool
+UtmError = VmError  # the old name, still raised and caught across the tree
 
 
 def osa(script: str, *args: str, timeout: float = 120) -> str:
@@ -190,8 +175,7 @@ def start(vm: str) -> None:
 
 
 def stop(vm: str, method: str = "request") -> None:
-    if method not in ("request", "force", "kill"):
-        raise UtmError("method must be request, force or kill")
+    check_stop(method)
     osa(_STOP, vm, method)
 
 
@@ -224,9 +208,13 @@ def execute(vm: str, argv: list[str], timeout: float = 60) -> ExecResult:
     """Runs argv[0] with argv[1:] in the guest (as the guest agent's user) and waits for it."""
     if not argv:
         raise UtmError("argv must name an executable")
-    if find(vm).backend == "apple":
-        return _ssh(vm, argv, timeout)
-    return parse_exec(osa(_EXEC, vm, str(timeout), *argv, timeout=timeout + 60))
+    return _exec(find(vm), argv, timeout)
+
+
+def _exec(vm: Vm, argv: list[str], timeout: float) -> ExecResult:
+    if vm.backend == "apple":
+        return _ssh(vm.id, argv, timeout)
+    return parse_exec(osa(_EXEC, vm.id, str(timeout), *argv, timeout=timeout + 60))
 
 
 def parse_exec(out: str) -> ExecResult:
@@ -238,13 +226,51 @@ def parse_exec(out: str) -> ExecResult:
 
 
 def snapshots(vm: str, action: str, name: str = "") -> str:
-    if action not in ("list", "create", "restore", "delete"):
-        raise UtmError("action must be list, create, restore or delete")
-    if action != "list" and not name:
-        raise UtmError(f"{action} needs a snapshot name")
+    check_snapshot(action, name)
     return osa(_SNAPSHOTS, vm, action, name, timeout=600)
 
 
 def add_qemu_arg(vm: str, arg: str) -> bool:
     """Appends an extra QEMU argument to a stopped VM's config; False if it was already there."""
     return osa(_ADD_QEMU_ARG, vm, arg) == "added"
+
+
+class UtmBackend:
+    label = "utm"
+    qmp_needs_setup = True
+
+    def list_vms(self) -> list[Vm]:
+        return list_vms()
+
+    def start(self, vm: Vm) -> None:
+        start(vm.id)
+
+    def stop(self, vm: Vm, method: str) -> None:
+        stop(vm.id, method)
+
+    def ips(self, vm: Vm) -> list[str]:
+        return ips(vm.id)
+
+    def execute(self, vm: Vm, argv: list[str], timeout: float) -> ExecResult:
+        return _exec(vm, argv, timeout)
+
+    def snapshots(self, vm: Vm, action: str, name: str) -> str:
+        return snapshots(vm.id, action, name)
+
+    def qmp(self, vm: Vm, commands: list[tuple[str, dict]]) -> object:
+        from . import qmp
+
+        return qmp._socket_run(vm.id, commands)
+
+    def screenshot_ppm(self, vm: Vm) -> bytes:
+        from . import qmp
+
+        return qmp._screendump_ppm(vm.id)
+
+    def transfer(self, vm: Vm, local: Path, guest_path: str, upload: bool) -> int:
+        from . import transfer
+
+        return transfer.transfer(vm.id, local, guest_path, upload)
+
+    def endpoint(self, vm: Vm, ip: str, port: int) -> tuple[str, int]:
+        return ip, port

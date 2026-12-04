@@ -5,7 +5,7 @@ import threading
 
 import pytest
 
-from utm_mcp import guest, qmp, server, utm
+from utm_mcp import guest, qmp, server, utm, vms
 
 
 @pytest.fixture
@@ -49,10 +49,12 @@ def fake_helper(monkeypatch):
 
     monkeypatch.setattr(guest, "_connect", connect)
     guest._conn.clear()
+    guest._ep.clear()
     yield state
     srv.shutdown()
     srv.server_close()
     guest._conn.clear()
+    guest._ep.clear()
 
 
 def test_call_sends_bearer_token_and_json_body(fake_helper):
@@ -90,6 +92,7 @@ def test_connection_refused_says_to_install_the_helper(monkeypatch):
     monkeypatch.setattr(guest, "_connect", lambda vm: ("127.0.0.1", "t"))
     monkeypatch.setattr(guest, "PORT", 1)
     guest._conn.clear()
+    guest._ep.clear()
     with pytest.raises(utm.UtmError, match="vm_helper_install"):
         guest.call("vm", "GET", "/info")
 
@@ -97,7 +100,7 @@ def test_connection_refused_says_to_install_the_helper(monkeypatch):
 def test_screenshot_returns_a_scale_note_only_when_needed(monkeypatch):
     png = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + (1280).to_bytes(4, "big") + (800).to_bytes(4, "big")
     shot = {"x-scale": "1.000000", "x-origin-x": "0", "x-origin-y": "0"}
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("id1", vm, "started", "qemu"))
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("id1", vm, "started", "qemu"))
     monkeypatch.setattr(guest, "screenshot", lambda *a: (png, shot))
     server._screen.clear()
     assert not isinstance(asyncio.run(server.vm_screenshot("vm")), list)
@@ -113,7 +116,7 @@ def test_screenshot_falls_back_to_qmp_without_helper_but_not_for_window_shots(mo
     def no_helper(*a):
         raise utm.UtmError("helper not installed")
 
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("id2", vm, "started", "qemu"))
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("id2", vm, "started", "qemu"))
     monkeypatch.setattr(guest, "screenshot", no_helper)
     monkeypatch.setattr(qmp, "screenshot", lambda vm_id: b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + bytes(8))
     assert asyncio.run(server.vm_screenshot("vm")) is not None
