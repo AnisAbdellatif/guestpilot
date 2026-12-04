@@ -11,6 +11,12 @@ from pathlib import Path
 from typing import Protocol
 
 
+def env(name: str) -> str | None:
+    """GUESTPILOT_<name>, else the pre-rename UTM_MCP_<name>."""
+    # shortcut: UTM_MCP_* fallback, remove after the next release
+    return os.environ.get(f"GUESTPILOT_{name}") or os.environ.get(f"UTM_MCP_{name}")
+
+
 class VmError(RuntimeError):
     pass
 
@@ -60,7 +66,7 @@ def backends() -> list[Backend]:
         found: list[Backend] = []
         if sys.platform == "darwin" and Path("/Applications/UTM.app").exists():
             found.append(utm.UtmBackend())
-        found += [libvirt.LibvirtBackend(u.strip()) for u in os.environ.get("UTM_MCP_LIBVIRT", "").split(",") if u.strip()]
+        found += [libvirt.LibvirtBackend(u.strip()) for u in env("LIBVIRT") or "".split(",") if u.strip()]
         _BACKENDS = found
     return _BACKENDS
 

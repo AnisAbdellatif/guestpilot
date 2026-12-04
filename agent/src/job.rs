@@ -1,8 +1,8 @@
 //! Jobs: commands that outlive an HTTP request. Output goes to `<id>.log`, the exit code to
-//! `<id>.exit`, the pid and start time to `<id>.json`, all under `C:\ProgramData\utm-mcp\jobs`
+//! `<id>.exit`, the pid and start time to `<id>.json`, all under `C:\ProgramData\guestpilot\jobs`
 //! (SYSTEM / Administrators only, like the token).
 //!
-//! Each job has its own runner, `utm-helper --job <id>`, started detached by `/job/start` as
+//! Each job has its own runner, `guestpilot-agent --job <id>`, started detached by `/job/start` as
 //! SYSTEM / root, so a job survives the session child and helper restarts. `start` hands the
 //! request over as `<id>.req`; the runner answers with `<id>.json` (started) or `<id>.err` (not).
 

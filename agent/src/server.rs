@@ -17,14 +17,14 @@ use desktop_kit::system::desktop;
 
 const ADDR: &str = "0.0.0.0:47123";
 #[cfg(windows)]
-const TOKEN_PATH: &str = r"C:\ProgramData\utm-mcp\token";
+const TOKEN_PATH: &str = r"C:\ProgramData\guestpilot\token";
 #[cfg(target_os = "linux")]
-const TOKEN_PATH: &str = "/var/lib/utm-mcp/token";
+const TOKEN_PATH: &str = "/var/lib/guestpilot/token";
 
 #[cfg(target_os = "macos")]
 fn token_path() -> String {
     format!(
-        "{}/Library/Application Support/utm-mcp/token",
+        "{}/Library/Application Support/guestpilot/token",
         std::env::var("HOME").unwrap_or_default()
     )
 }
@@ -56,7 +56,7 @@ pub fn run() {
     #[cfg(windows)]
     desktop_kit::display::set_dpi_aware();
     #[cfg(windows)]
-    let _instance = match unsafe { CreateMutexW(None, true, w!("Global\\utm-helper")) } {
+    let _instance = match unsafe { CreateMutexW(None, true, w!("Global\\guestpilot-agent")) } {
         Ok(h) if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS => h,
         Ok(_) => return,
         Err(_) => std::process::exit(1),

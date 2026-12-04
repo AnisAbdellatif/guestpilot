@@ -1,6 +1,8 @@
-# utm-helper
+# guestpilot-agent
 
-In-guest helper for Windows guests of [utm-mcp](../README.md). Rust, `utm-helper.exe`, one binary per
+Formerly utm-mcp: re-run `vm_helper_install` on each VM; it removes the old agent.
+
+In-guest agent (the "helper" of `vm_helper_install`) for Windows, Linux and macOS guests of [guestpilot](../README.md). Rust, `guestpilot-agent.exe`, one binary per
 architecture (arm64, x64). The OS work (capture, UI Automation, tokens, UAC, desktops) lives in the
 public crate [desktop-kit](https://github.com/AnisAbdellatif/desktop-kit) (git tag `v0.2.0`, features
 `uac`); this crate is only the HTTP shell around it: auth, routing, JSON, status codes.
@@ -9,12 +11,12 @@ public crate [desktop-kit](https://github.com/AnisAbdellatif/desktop-kit) (git t
 
 One exe, two modes picked by the first argument (no argument: usage, exit 2):
 
-- `--supervise`: started at boot by the SYSTEM scheduled task `utm-mcp-helper`. Runs in session 0,
+- `--supervise`: started at boot by the SYSTEM scheduled task `guestpilot-agent`. Runs in session 0,
   has no listener. Every 2 s it reads the active console session; with no live child, or a changed
   session, it starts a `--session` child (own token, session id swapped, desktop `winsta0\default`)
-  and respawns it when it dies (5 s back-off after quick deaths). Mutex `Global\utm-helper-supervisor`.
+  and respawns it when it dies (5 s back-off after quick deaths). Mutex `Global\guestpilot-agent-supervisor`.
 - `--session`: SYSTEM *inside the user's session*, the HTTP server on `0.0.0.0:47123`. Mutex
-  `Global\utm-helper`; retries the bind for 10 s while an old child still holds the port.
+  `Global\guestpilot-agent`; retries the bind for 10 s while an old child still holds the port.
 
 Why SYSTEM in the user's session: the guest agent sits in session 0 and sees no desktop; a normal
 user process can't touch elevated windows (UIPI) or the UAC prompt. SYSTEM in the session can, by
@@ -78,7 +80,7 @@ in `src/check.rs` (unit-tested on any host):
 
 ### Jobs
 
-Files under `C:\ProgramData\utm-mcp\jobs` (same ACL as the token): `<id>.log` (stdout and stderr
+Files under `C:\ProgramData\guestpilot\jobs` (same ACL as the token): `<id>.log` (stdout and stderr
 interleaved as they arrive, lossy UTF-8, capped at 64 MB: the pipe is still drained), `<id>.json`
 (pid, process start time, `argv[0]` only: arguments may hold secrets), `<id>.exit` (exit code,
 written once, first writer wins). `running` = no `.exit` file and the pid alive with the recorded
@@ -114,22 +116,22 @@ To unlock with `/ui/act`: invoke the `Lock Screen` pane (`id=InvokableLockConten
 `set_value` the `Password` edit (`id=PasswordField_2`), invoke `SubmitButton`.
 
 ## macOS guests
-`utm-helper-macos-{arm64,x64}`, run by a LaunchAgent in the user's GUI session as that user (no supervisor, `as=user` only).
+`guestpilot-agent-macos-{arm64,x64}`, run by a LaunchAgent in the user's GUI session as that user (no supervisor, `as=user` only).
 Everything goes through desktop-kit's macOS backends (libproc, CoreGraphics capture/CGEvent input, Accessibility API for
 windows and the UI tree). `POST /input` (`type`, `key`, `click`, `scroll`; macOS only, 422 elsewhere) is the keyboard/mouse
 endpoint; `/info` has `permissions` (accessibility, screen_recording); a missing grant gives 403/500 naming it. Only
-`/uac` and `as=admin|system` are 422. `scripts/build_helper.sh` builds both darwin targets natively.
+`/uac` and `as=admin|system` are 422. `scripts/build_agent.sh` builds both darwin targets natively.
 
 ## Linux guests
 
-Same binary layout and API, one static musl binary per arch (`utm-helper-linux-{arm64,x64}`).
+Same binary layout and API, one static musl binary per arch (`guestpilot-agent-linux-{arm64,x64}`).
 
-- `--supervise`: root, systemd unit `utm-mcp-helper` (`Restart=always`), no listener, no mutex. Every 2 s it
+- `--supervise`: root, systemd unit `guestpilot-agent` (`Restart=always`), no listener, no mutex. Every 2 s it
   reads `session::graphical()` (active local x11/wayland login); a changed session id restarts the
   `--session` child, which runs as root with an `env_clear()`ed environment holding only the session's
   `DISPLAY XAUTHORITY XDG_SESSION_TYPE WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS` plus `PATH`.
   With no graphical login a child still runs. Same quick-death back-off as Windows.
-- Files under `/var/lib/utm-mcp` (0700 root): `utm-helper`, `token`, `jobs/`.
+- Files under `/var/lib/guestpilot` (0700 root): `guestpilot-agent`, `token`, `jobs/`.
 - `/ui/tree`, `/ui/act`, `/uac` answer 422 `<path> needs Windows`.
 - `/info` adds `os` (`windows`/`linux`); on Linux `session` is `active`/`locked`/`none`, `desktop` is `x11`/`wayland`/null, no `hkl`.
 - `/close` sends the close request and never answers save prompts (`discard` has no effect).
@@ -137,19 +139,19 @@ Same binary layout and API, one static musl binary per arch (`utm-helper-linux-{
 
 ## Security
 
-- Token: 32 random bytes as hex, written at install to `C:\ProgramData\utm-mcp\token`. The helper
+- Token: 32 random bytes as hex, written at install to `C:\ProgramData\guestpilot\token`. The helper
   exits if it's missing.
 - The folder is readable and writable only by SYSTEM and Administrators (inheritance off).
-- Firewall rule `utm-helper` allows TCP 47123 from `LocalSubnet` only.
+- Firewall rule `guestpilot-agent` allows TCP 47123 from `LocalSubnet` only.
 - Request bodies are never logged.
 - Whoever holds the token can run programs as SYSTEM or as the user's elevated token with no
   prompt. For test VMs only.
 
 ## Build and test
 
-- `scripts/build_helper.sh` (repo root) cross-builds both architectures from macOS (`cargo-xwin`, the
-  two `*-pc-windows-msvc` rustup targets, brew `llvm` and `lld`) into `src/utm_mcp/bin/`.
-- `scripts/build_helper.sh` also builds `aarch64-` and `x86_64-unknown-linux-musl` (linker `rust-lld`).
+- `scripts/build_agent.sh` (repo root) cross-builds both architectures from macOS (`cargo-xwin`, the
+  two `*-pc-windows-msvc` rustup targets, brew `llvm` and `lld`) into `src/guestpilot/bin/`.
+- `scripts/build_agent.sh` also builds `aarch64-` and `x86_64-unknown-linux-musl` (linker `rust-lld`).
   Check: `cargo clippy --target aarch64-unknown-linux-musl -- -D warnings`.
 - Off Windows, Linux and macOS `main` prints a stub; only `api`, `auth`, `check`, `closebtn`, `joblog` and `ps` compile there, so
   `cargo test` runs their unit tests on the Mac.

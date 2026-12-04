@@ -99,11 +99,12 @@ fn stop(p: &mut Proc) {
 
 pub fn run() {
     #[cfg(windows)]
-    let _instance = match unsafe { CreateMutexW(None, true, w!("Global\\utm-helper-supervisor")) } {
-        Ok(h) if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS => h,
-        Ok(_) => return,
-        Err(_) => std::process::exit(1),
-    };
+    let _instance =
+        match unsafe { CreateMutexW(None, true, w!("Global\\guestpilot-agent-supervisor")) } {
+            Ok(h) if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS => h,
+            Ok(_) => return,
+            Err(_) => std::process::exit(1),
+        };
     let (mut child, mut quick, mut hold) = (None::<Child>, 0, Instant::now());
     loop {
         let (key, serve) = current();

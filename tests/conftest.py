@@ -1,6 +1,6 @@
 import pytest
 
-from utm_mcp import guest, utm, vms
+from guestpilot import guest, utm, vms
 
 
 @pytest.fixture(autouse=True)

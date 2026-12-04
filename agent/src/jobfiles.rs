@@ -12,13 +12,13 @@ use crate::api::{fail, ApiErr, Res};
 use crate::joblog::{self, LOG_CAP};
 
 #[cfg(windows)]
-pub const DIR: &str = r"C:\ProgramData\utm-mcp\jobs";
+pub const DIR: &str = r"C:\ProgramData\guestpilot\jobs";
 #[cfg(target_os = "linux")]
-pub const DIR: &str = "/var/lib/utm-mcp/jobs";
+pub const DIR: &str = "/var/lib/guestpilot/jobs";
 /// Only so the unit tests build on the host; the helper runs on Windows and Linux.
 // shortcut: /tmp is world-listable (job files are 0600) and cleared on reboot; move under the user's Library if that matters
 #[cfg(target_os = "macos")]
-pub const DIR: &str = "/private/tmp/utm-mcp-jobs";
+pub const DIR: &str = "/private/tmp/guestpilot-jobs";
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub const DIR: &str = "/nonexistent";
 

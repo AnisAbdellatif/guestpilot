@@ -1,4 +1,4 @@
-"""MCP tools for driving UTM virtual machines (QEMU backend for everything past lifecycle)."""
+"""MCP tools for driving virtual machines (QEMU backend for everything past lifecycle)."""
 
 import asyncio
 import time
@@ -9,9 +9,9 @@ from mcp.server.mcpserver import Image, MCPServer
 from . import desktop, guest, keys, ops, qmp, utm, vms
 
 mcp = MCPServer(
-    "utm",
+    "guestpilot",
     instructions=(
-        "Drive virtual machines: UTM on this Mac and, when configured, libvirt hosts (name@host picks one when a name is ambiguous). vm_exec runs commands through the guest agent "
+        "Drive virtual machines (UTM on this Mac, libvirt local or over ssh); name@host picks one when a name is ambiguous. vm_exec runs commands through the guest agent "
         "(as SYSTEM/root, no desktop): use it for shell work. On Windows and Linux (X11) guests run "
         "vm_helper_install once: it puts a helper in the guest (SYSTEM inside the logged-in user's "
         "session on Windows; root with the user's desktop env on Linux). "
@@ -207,7 +207,7 @@ async def vm_clipboard(vm: str, text: str | None = None) -> str:
 async def vm_helper_install(vm: str) -> str:
     """Installs (or updates) and starts the helper in a Windows, Linux or macOS guest (macOS: a LaunchAgent as the user; needs SSH, see README). Windows: a SYSTEM
     scheduled task (at boot) that keeps a SYSTEM process in the logged-in user's session. Linux: the
-    systemd unit utm-mcp-helper (root, X11 session env). It serves HTTP on the VM network behind a
+    systemd unit guestpilot-agent (root, X11 session env). It serves HTTP on the VM network behind a
     random token. It powers vm_run_user, vm_windows, vm_window,
     vm_ui_tree, vm_ui_act, vm_wait, vm_info, vm_uac, vm_clipboard/vm_paste, helper screenshots and
     the live keyboard layout for vm_type."""

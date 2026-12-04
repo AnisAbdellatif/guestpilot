@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from utm_mcp import desktop as d, guest, server, utm
+from guestpilot import desktop as d, guest, server, utm
 
 VM = os.environ.get("UTM_TEST_VM", "")
 pytestmark = pytest.mark.skipif(not VM, reason="set UTM_TEST_VM to a running Windows VM with the helper installed")
@@ -34,7 +34,7 @@ async def main():
     await step('windows', d.vm_windows(VM), lambda r: 'otepad' in r, lambda r: r[:120])
     await step('focus', d.vm_window(VM, hw, 'focus'), lambda r: r.get('ok'))
     await step('ui tree', d.vm_ui_tree(VM, hw, max_depth=6), lambda r: 'Document' in r, lambda r: len(r))
-    await step('ui act set_value', d.vm_ui_act(VM, 'set_value', role='Document', value='utm-helper ✓ äöü', hwnd=hw), lambda r: r.get('ok'))
+    await step('ui act set_value', d.vm_ui_act(VM, 'set_value', role='Document', value='guestpilot-agent ✓ äöü', hwnd=hw), lambda r: r.get('ok'))
     await step('wait screen_change(timeout ok)', d.vm_wait(VM, 'screen_change', timeout=3), lambda r: 'ok' in r)
     await step('clipboard set', asyncio.to_thread(guest.set_clipboard, vm_id, 'clip ✓ 日本 😀'))
     await step('clipboard get', asyncio.to_thread(guest.get_clipboard, vm_id), lambda r: r=='clip ✓ 日本 😀')

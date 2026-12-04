@@ -3,7 +3,7 @@ import base64
 
 import pytest
 
-from utm_mcp import guest, ops, utm, vms
+from guestpilot import guest, ops, utm, vms
 
 
 def decode(argv):

@@ -17,13 +17,13 @@ jobs:
           targets: aarch64-unknown-linux-musl,x86_64-unknown-linux-musl,aarch64-pc-windows-msvc,x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: helper
+          workspaces: agent
       - run: cargo install cargo-xwin --locked
-      - run: scripts/build_helper.sh
+      - run: scripts/build_agent.sh
       - name: Checksums
-        working-directory: src/utm_mcp/bin
-        run: sha256sum utm-helper-* > SHA256SUMS
+        working-directory: src/guestpilot/bin
+        run: sha256sum guestpilot-agent-* > SHA256SUMS
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" src/utm_mcp/bin/* --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" src/guestpilot/bin/* --title "$GITHUB_REF_NAME" --generate-notes

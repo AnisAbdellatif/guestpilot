@@ -4,9 +4,9 @@ import subprocess
 
 import pytest
 
-from utm_mcp import libvirt, tunnel, vms
-from utm_mcp.libvirt import LibvirtBackend
-from utm_mcp.vms import Vm, VmError
+from guestpilot import libvirt, tunnel, vms
+from guestpilot.libvirt import LibvirtBackend
+from guestpilot.vms import Vm, VmError
 
 VM = Vm("uuid-1", "web", "started", "libvirt", "ts-homeserver")
 

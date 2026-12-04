@@ -5,12 +5,12 @@ import threading
 
 import pytest
 
-from utm_mcp import guest, qmp, server, utm, vms
+from guestpilot import guest, qmp, server, utm, vms
 
 
 @pytest.fixture
 def fake_helper(monkeypatch):
-    """A local stand-in for utm-helper: records requests, answers by path, accepts one valid token."""
+    """A local stand-in for guestpilot-agent: records requests, answers by path, accepts one valid token."""
     state = {"token": "tok1", "seen": [], "connects": 0}
 
     class Handler(http.server.BaseHTTPRequestHandler):

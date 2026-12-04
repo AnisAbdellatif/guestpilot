@@ -18,7 +18,7 @@ from . import vms
 PORT_BASE = 4700
 PORT_RANGE = 200
 # QEMU runs in the QEMUHelper XPC service and may only write inside its own container.
-EXCHANGE = Path.home() / "Library/Containers/com.utmapp.QEMUHelper/Data/Documents/utm-mcp"
+EXCHANGE = Path.home() / "Library/Containers/com.utmapp.QEMUHelper/Data/Documents/guestpilot"
 # QEMU applies keys at ~50 ms per combo on a TCG guest; the QMP reply comes before that.
 # shortcut: fixed estimate, a slower guest still lags behind (raise it if typed text trails the reply)
 DRAIN_PER_COMBO = 0.06

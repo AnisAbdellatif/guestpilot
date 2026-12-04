@@ -1,13 +1,13 @@
-"""The in-guest helper (Windows and Linux) and the guest's keyboard layout.
+"""The in-guest agent, installed by vm_helper_install (Windows, Linux, macOS) and the guest's keyboard layout.
 
 vm_exec runs as SYSTEM in session 0 on Windows: no desktop, no clipboard, no keyboard layout.
-`utm-helper.exe` (Rust, helper/) runs as SYSTEM *inside the logged-in user's session* (a SYSTEM
+`guestpilot-agent.exe` (the guest agent, Rust, agent/) runs as SYSTEM *inside the logged-in user's session* (a SYSTEM
 service, `--supervise`, keeps a `--session` child there) and serves HTTP on PORT; `call` is the
 client. Being SYSTEM on the input desktop, it also sees elevated windows and the UAC prompt.
-The token is generated at install and kept in C:\\ProgramData\\utm-mcp\\token, readable by
+The token is generated at install and kept in C:\\ProgramData\\guestpilot\\token, readable by
 SYSTEM and Administrators only. Without the helper, the layout comes from the user's registry.
-On Linux the same helper (static musl binary) runs as root from the systemd unit `utm-mcp-helper`
-(`--supervise` keeps a `--session` child in the graphical session); files live in /var/lib/utm-mcp
+On Linux the same helper (static musl binary) runs as root from the systemd unit `guestpilot-agent`
+(`--supervise` keeps a `--session` child in the graphical session); files live in /var/lib/guestpilot
 (0700 root) and the token is generated inside the guest, so it never appears on a command line.
 """
 
@@ -24,15 +24,22 @@ from pathlib import Path
 from . import keys, transfer, vms
 
 PORT = 47123
-DIR = r"C:\ProgramData\utm-mcp"
-EXE = DIR + r"\utm-helper.exe"
-TASK = "utm-mcp-helper"
-LINUX_DIR = "/var/lib/utm-mcp"
-UNIT = "utm-mcp-helper"
-MAC_DIR = "$HOME/Library/Application Support/utm-mcp"
-MAC_LABEL = "com.utm-mcp.helper"
+DIR = r"C:\ProgramData\guestpilot"
+EXE = DIR + r"\guestpilot-agent.exe"
+TASK = "guestpilot-agent"
+LINUX_DIR = "/var/lib/guestpilot"
+UNIT = "guestpilot-agent"
+MAC_DIR = "$HOME/Library/Application Support/guestpilot"
+MAC_LABEL = "com.guestpilot.agent"
+AGENT = "guestpilot-agent"
+# Names from before the rename to guestpilot; installs and uninstalls remove them so a guest never runs two agents on PORT.
+_LEGACY = {
+    "win": dict(dir=r"C:\ProgramData\utm-mcp", task="utm-mcp-helper", agent="utm-helper"),
+    "linux": dict(dir="/var/lib/utm-mcp", unit="utm-mcp-helper", agent="utm-helper", port=PORT),
+    "mac": dict(dir="$HOME/Library/Application Support/utm-mcp", label="com.utm-mcp.helper", agent="utm-helper"),
+}
 BIN = Path(__file__).parent / "bin"
-RELEASES = "https://github.com/AnisAbdellatif/utm-mcp/releases/download"
+RELEASES = "https://github.com/AnisAbdellatif/guestpilot/releases/download"
 NOT_RUNNING = "helper not running: call vm_helper_install"
 
 # Runs as SYSTEM: the logged-in user's default layout from their registry hive.
@@ -52,14 +59,14 @@ _PREPARE = r"""
 $ErrorActionPreference = 'Stop'
 $d = '{dir}'
 Stop-ScheduledTask -TaskName '{task}' -ErrorAction SilentlyContinue
-Get-CimInstance Win32_Process -Filter "name='utm-helper.exe'" | Where-Object {{ $_.CommandLine -like '*--supervise*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}
-Stop-Process -Name utm-helper -Force -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "name='guestpilot-agent.exe'" | Where-Object {{ $_.CommandLine -like '*--supervise*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}
+Stop-Process -Name guestpilot-agent -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 500
 New-Item -ItemType Directory -Force $d | Out-Null
 icacls $d /reset /T /C /Q | Out-Null
 icacls $d /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
 if ($LASTEXITCODE -ne 0) {{ throw 'icacls failed' }}
-Get-ChildItem $d -File | Where-Object Name -ne 'utm-helper.exe' | Remove-Item -Force
+Get-ChildItem $d -File | Where-Object Name -ne 'guestpilot-agent.exe' | Remove-Item -Force
 [IO.File]::WriteAllText("$d\token", '{token}')
 'ok'
 """
@@ -67,8 +74,8 @@ Get-ChildItem $d -File | Where-Object Name -ne 'utm-helper.exe' | Remove-Item -F
 # Runs as SYSTEM: firewall rule for the VM subnet, then a boot-time SYSTEM task that runs the supervisor, started now.
 _START = r"""
 $ErrorActionPreference = 'Stop'
-Get-NetFirewallRule -DisplayName utm-helper -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-New-NetFirewallRule -DisplayName utm-helper -Direction Inbound -Protocol TCP -LocalPort {port} -RemoteAddress LocalSubnet -Action Allow | Out-Null
+Get-NetFirewallRule -DisplayName guestpilot-agent -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+New-NetFirewallRule -DisplayName guestpilot-agent -Direction Inbound -Protocol TCP -LocalPort {port} -RemoteAddress LocalSubnet -Action Allow | Out-Null
 $act = New-ScheduledTaskAction -Execute '{exe}' -Argument '--supervise'
 $set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 $pr = New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest
@@ -78,19 +85,19 @@ Start-ScheduledTask -TaskName '{task}'
 
 # Runs as root: stop any old helper, lock the folder down, make the token in the guest (never in argv).
 _LINUX_PREPARE = r"""
-systemctl stop {unit} 2>/dev/null; pkill -x utm-helper; sleep 0.5
+systemctl stop {unit} 2>/dev/null; pkill -x guestpilot-agent; sleep 0.5
 umask 077; mkdir -p {dir}/jobs && chmod 700 {dir} && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > {dir}/token && test -s {dir}/token && echo ok
 """
 
 # Runs as root: the supervisor as a boot-time unit, started now.
 _LINUX_START = """
-chmod 700 {dir}/utm-helper && cat > /etc/systemd/system/{unit}.service <<'EOF' && systemctl daemon-reload && systemctl enable --now {unit} && echo ok
+chmod 700 {dir}/guestpilot-agent && cat > /etc/systemd/system/{unit}.service <<'EOF' && systemctl daemon-reload && systemctl enable --now {unit} && echo ok
 [Unit]
-Description=utm-mcp helper
+Description=guestpilot agent
 After=systemd-logind.service
 
 [Service]
-ExecStart={dir}/utm-helper --supervise
+ExecStart={dir}/guestpilot-agent --supervise
 Restart=always
 RestartSec=2
 
@@ -121,23 +128,23 @@ if [ -n "$host" ]; then
 fi
 systemctl disable --now {unit} 2>/dev/null
 rm -f /etc/systemd/system/{unit}.service; systemctl daemon-reload
-pkill -x utm-helper; rm -rf {dir}; echo ok
+pkill -x {agent}; rm -rf {dir}; echo ok
 """
 
 # Runs as the guest user (over SSH): stop any old helper, make the token in the guest (never in argv).
 _MAC_PREPARE = r"""
-launchctl bootout gui/$(id -u)/{label} 2>/dev/null; pkill -x utm-helper; sleep 0.5
+launchctl bootout gui/$(id -u)/{label} 2>/dev/null; pkill -x guestpilot-agent; sleep 0.5
 umask 077; d="{dir}"; mkdir -p "$d" && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$d/token" && test -s "$d/token" && echo ok
 """
 
 # Runs as the guest user: a LaunchAgent in their GUI session (so it has their pasteboard and, once granted, Screen Recording).
 _MAC_START = """
-d="{dir}"; chmod 755 "$d/utm-helper"; p="$HOME/Library/LaunchAgents/{label}.plist"; mkdir -p "$HOME/Library/LaunchAgents"
+d="{dir}"; chmod 755 "$d/guestpilot-agent"; p="$HOME/Library/LaunchAgents/{label}.plist"; mkdir -p "$HOME/Library/LaunchAgents"
 cat > "$p" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>Label</key><string>{label}</string>
-<key>ProgramArguments</key><array><string>$d/utm-helper</string><string>--session</string></array>
+<key>ProgramArguments</key><array><string>$d/guestpilot-agent</string><string>--session</string></array>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
 </dict></plist>
 EOF
@@ -149,10 +156,10 @@ launchctl bootstrap gui/$(id -u) "$p" && echo ok
 # ad-hoc one changes with every build and loses the grant on each update.
 _MAC_SIGN = r"""
 d="{dir}"; kc="$d/sign.keychain-db"
-codesign -dvv "$d/utm-helper" 2>&1 | grep -q "Authority=Developer ID" && echo ok && exit 0
-if ! security find-identity -p codesigning "$kc" 2>/dev/null | grep -q utm-mcp-helper; then
+codesign -dvv "$d/guestpilot-agent" 2>&1 | grep -q "Authority=Developer ID" && echo ok && exit 0
+if ! security find-identity -p codesigning "$kc" 2>/dev/null | grep -q guestpilot-agent; then
   t=$(mktemp -d) && cd "$t" || exit 1
-  printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=utm-mcp-helper\n[ext]\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\nbasicConstraints=critical,CA:false\n' > o.cnf
+  printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=guestpilot-agent\n[ext]\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\nbasicConstraints=critical,CA:false\n' > o.cnf
   openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -days 3650 -config o.cnf 2>/dev/null &&
   openssl pkcs12 -export -inkey k.pem -in c.pem -out c.p12 -passout pass:x 2>/dev/null || exit 1
   rm -f "$kc"; security create-keychain -p "" "$kc" && security set-keychain-settings "$kc" &&
@@ -160,11 +167,11 @@ if ! security find-identity -p codesigning "$kc" 2>/dev/null | grep -q utm-mcp-h
   security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" "$kc" >/dev/null || exit 1
   rm -rf "$t"
 fi
-security unlock-keychain -p "" "$kc" && codesign --force --keychain "$kc" -s utm-mcp-helper "$d/utm-helper" && echo ok
+security unlock-keychain -p "" "$kc" && codesign --force --keychain "$kc" -s guestpilot-agent "$d/guestpilot-agent" && echo ok
 """
 
 _MAC_UNINSTALL = """
-launchctl bootout gui/$(id -u)/{label} 2>/dev/null; pkill -x utm-helper
+launchctl bootout gui/$(id -u)/{label} 2>/dev/null; pkill -x {agent}
 rm -f "$HOME/Library/LaunchAgents/{label}.plist"; rm -rf "{dir}"; echo ok
 """
 
@@ -173,9 +180,9 @@ _UNINSTALL = r"""
 $ErrorActionPreference = 'SilentlyContinue'
 Stop-ScheduledTask -TaskName '{task}'
 Unregister-ScheduledTask -TaskName '{task}' -Confirm:$false
-Get-CimInstance Win32_Process -Filter "name='utm-helper.exe'" | Where-Object {{ $_.CommandLine -like '*--supervise*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}
-Stop-Process -Name utm-helper -Force
-Get-NetFirewallRule -DisplayName utm-helper | Remove-NetFirewallRule
+Get-CimInstance Win32_Process -Filter "name='{agent}.exe'" | Where-Object {{ $_.CommandLine -like '*--supervise*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}
+Stop-Process -Name {agent} -Force
+Get-NetFirewallRule -DisplayName {agent} | Remove-NetFirewallRule
 Start-Sleep -Milliseconds 500
 Remove-Item -Recurse -Force '{dir}'
 if (Test-Path '{dir}') {{ 'dir still there' }} else {{ 'ok' }}
@@ -303,13 +310,13 @@ def binary(name: str) -> Path:
     if exe.is_file():
         return exe
     try:
-        base = f"{RELEASES}/v{importlib.metadata.version('utm-mcp')}"
+        base = f"{RELEASES}/v{importlib.metadata.version('guestpilot')}"
         sums = {l.split()[-1].lstrip("*"): l.split()[0] for l in _download(f"{base}/SHA256SUMS").decode().splitlines() if l.strip()}
         data = _download(f"{base}/{name}")
     except (OSError, ValueError, importlib.metadata.PackageNotFoundError) as e:
-        raise vms.VmError(f"{name} is missing and the release download failed ({e}): run scripts/build_helper.sh") from None
+        raise vms.VmError(f"{name} is missing and the release download failed ({e}): run scripts/build_agent.sh") from None
     if hashlib.sha256(data).hexdigest() != sums.get(name):
-        raise vms.VmError(f"{name}: SHA256 does not match SHA256SUMS in the release; run scripts/build_helper.sh")
+        raise vms.VmError(f"{name}: SHA256 does not match SHA256SUMS in the release; run scripts/build_agent.sh")
     BIN.mkdir(parents=True, exist_ok=True)
     part = exe.with_name(name + ".part")
     part.write_bytes(data)
@@ -317,16 +324,35 @@ def binary(name: str) -> Path:
     return exe
 
 
+def _uninstall_win(vm: str, names: dict) -> None:
+    out = _ps(vm, _UNINSTALL.format(**names), 60)
+    if out != "ok":
+        raise vms.VmError(f"uninstall failed: {out[:200]!r}")
+
+
+def _uninstall(vm: str, os_: str, names: dict) -> None:
+    if os_ == "win":
+        _uninstall_win(vm, names)
+    else:
+        _sh(vm, {"mac": _MAC_UNINSTALL, "linux": _LINUX_UNINSTALL}[os_].format(**names), "uninstall")
+
+
+def _remove_legacy(vm: str, os_: str) -> None:
+    try:
+        _uninstall(vm, os_, _LEGACY[os_])
+    except (vms.VmError, OSError):  # nothing old to remove, or it was already gone
+        pass
+
+
+def _os(vm: str) -> str:
+    return "mac" if is_mac(vm) else "win" if is_windows(vm) else "linux"
+
+
 def uninstall_helper(vm: str) -> str:
     _conn.pop(vm, None)
-    if is_mac(vm):
-        _sh(vm, _MAC_UNINSTALL.format(dir=MAC_DIR, label=MAC_LABEL), "uninstall")
-    elif is_windows(vm):
-        out = _ps(vm, _UNINSTALL.format(dir=DIR, task=TASK), 60)
-        if out != "ok":
-            raise vms.VmError(f"uninstall failed: {out[:200]!r}")
-    else:
-        _sh(vm, _LINUX_UNINSTALL.format(dir=LINUX_DIR, unit=UNIT, port=PORT), "uninstall")
+    os_ = _os(vm)
+    _remove_legacy(vm, os_)
+    _uninstall(vm, os_, {"win": dict(dir=DIR, task=TASK, agent=AGENT), "linux": dict(dir=LINUX_DIR, unit=UNIT, agent=AGENT, port=PORT), "mac": dict(dir=MAC_DIR, label=MAC_LABEL, agent=AGENT)}[os_])
     return "uninstalled: helper stopped, task/unit/agent, firewall rule and files removed"
 
 
@@ -335,10 +361,11 @@ def _install_linux(vm: str) -> str:
     arch = {"aarch64": "arm64", "x86_64": "x64"}.get(machine)
     if arch is None:
         raise vms.VmError(f"unsupported guest architecture {machine!r}: aarch64 or x86_64 only")
-    exe = binary(f"utm-helper-linux-{arch}")
+    exe = binary(f"guestpilot-agent-linux-{arch}")
     _conn.pop(vm, None)
+    _remove_legacy(vm, "linux")
     _sh(vm, _LINUX_PREPARE.format(dir=LINUX_DIR, unit=UNIT), "preparing the guest")
-    vms.transfer(vm, exe, LINUX_DIR + "/utm-helper", upload=False)
+    vms.transfer(vm, exe, LINUX_DIR + "/guestpilot-agent", upload=False)
     _sh(vm, _LINUX_START.format(dir=LINUX_DIR, unit=UNIT), "starting the helper")
     host = vms.peer_ip(vm, transfer.guest_ipv4(vm))
     _sh(vm, _LINUX_FIREWALL.format(dir=LINUX_DIR, host=host, port=PORT), "opening the firewall")
@@ -349,11 +376,12 @@ def _install_macos(vm: str) -> str:
     arch = {"arm64": "arm64", "x86_64": "x64"}.get(vms.execute(vm, ["uname", "-m"], 15).stdout.strip())
     if arch is None:
         raise vms.VmError("unsupported guest architecture: arm64 or x86_64 only")
-    exe = binary(f"utm-helper-macos-{arch}")
+    exe = binary(f"guestpilot-agent-macos-{arch}")
     _conn.pop(vm, None)
+    _remove_legacy(vm, "mac")
     _sh(vm, _MAC_PREPARE.format(dir=MAC_DIR, label=MAC_LABEL), "preparing the guest")
     home = vms.execute(vm, ["sh", "-c", 'printf %s "$HOME"'], 15).stdout.strip()
-    vms.transfer(vm, exe, home + "/Library/Application Support/utm-mcp/utm-helper", upload=False)
+    vms.transfer(vm, exe, home + "/Library/Application Support/guestpilot/guestpilot-agent", upload=False)
     _sh(vm, _MAC_SIGN.format(dir=MAC_DIR), "signing the helper")
     _sh(vm, _MAC_START.format(dir=MAC_DIR, label=MAC_LABEL), "starting the helper")
     return _await_helper(vm, "the user")
@@ -366,8 +394,9 @@ def install_helper(vm: str) -> str:
         return _install_linux(vm)
     # the guest agent may be an emulated x64 process, so the environment says AMD64 on ARM64: ask the CPU
     arch = "arm64" if _ps(vm, "(Get-CimInstance Win32_Processor).Architecture", 15) == "12" else "x64"
-    exe = binary(f"utm-helper-{arch}.exe")
+    exe = binary(f"guestpilot-agent-{arch}.exe")
     _conn.pop(vm, None)
+    _remove_legacy(vm, "win")
     out = _ps(vm, _PREPARE.format(dir=DIR, task=TASK, token=secrets.token_hex(32)), 60)
     if out != "ok":
         raise vms.VmError(f"preparing the guest failed: {out[:200]!r}")

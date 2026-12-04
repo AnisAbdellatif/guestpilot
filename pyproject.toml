@@ -1,14 +1,15 @@
 [project]
-name = "utm-mcp"
+name = "guestpilot"
 version = "0.5.0"
-description = "MCP server that lets an LLM drive UTM virtual machines: lifecycle, guest commands with output, files, screenshots, keyboard and mouse."
+description = "MCP server that lets an LLM drive virtual machines (UTM, libvirt): lifecycle, guest commands with output, files, screenshots, keyboard and mouse."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = ["mcp>=2.3"]
 
 [project.scripts]
-utm-mcp = "utm_mcp.server:main"
+guestpilot = "guestpilot.server:main"
+utm-mcp = "guestpilot.server:main"  # old name; remove after the next release
 
 [dependency-groups]
 dev = ["pytest>=8"]

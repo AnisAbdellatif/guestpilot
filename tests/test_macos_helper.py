@@ -2,7 +2,7 @@ import subprocess
 
 import pytest
 
-from utm_mcp import guest, transfer, utm, vms
+from guestpilot import guest, transfer, utm, vms
 
 
 @pytest.fixture
@@ -17,7 +17,7 @@ def mac(monkeypatch, tmp_path):
             return utm.ExecResult(0, "/Users/macos", "", False)
         return utm.ExecResult(0, "ok\n", "", False)
 
-    for name in ("utm-helper-macos-arm64", "utm-helper-macos-x64"):
+    for name in ("guestpilot-agent-macos-arm64", "guestpilot-agent-macos-x64"):
         (tmp_path / name).write_bytes(b"macho")
     monkeypatch.setattr(vms, "execute", execute)
     monkeypatch.setattr(guest, "is_mac", lambda vm: True)
@@ -29,14 +29,29 @@ def mac(monkeypatch, tmp_path):
 
 def test_install_picks_the_arch_binary_and_never_puts_the_token_in_argv(mac):
     assert "installed" in guest.install_helper("vm")
-    assert mac["pushed"] == [("utm-helper-macos-arm64", "/Users/macos/Library/Application Support/utm-mcp/utm-helper", False)]
+    assert mac["pushed"] == [("guestpilot-agent-macos-arm64", "/Users/macos/Library/Application Support/guestpilot/guestpilot-agent", False)]
     assert not any("secrets" in a or len(a) == 64 for argv in mac["argv"] for a in argv)
+
+
+def test_install_removes_the_old_agent_first_and_ignores_its_failure(mac, monkeypatch):
+    run, scripts = vms.execute, []
+
+    def execute(vm, argv, timeout=60):
+        scripts.append(argv[-1])
+        if "utm-mcp" in " ".join(argv):
+            return utm.ExecResult(1, "", "no such label", False)
+        return run(vm, argv, timeout)
+
+    monkeypatch.setattr(vms, "execute", execute)
+    assert "installed" in guest.install_helper("vm")
+    legacy = next(i for i, x in enumerate(scripts) if "com.utm-mcp.helper" in x)
+    assert legacy < next(i for i, x in enumerate(scripts) if "/dev/urandom" in x) and "pkill -x utm-helper" in scripts[legacy]
 
 
 def test_install_x64(mac):
     mac["machine"] = "x86_64\n"
     guest.install_helper("vm")
-    assert mac["pushed"][0][0] == "utm-helper-macos-x64"
+    assert mac["pushed"][0][0] == "guestpilot-agent-macos-x64"
 
 
 def test_install_rejects_other_architectures(mac):
@@ -48,18 +63,18 @@ def test_install_rejects_other_architectures(mac):
 def test_connect_reads_the_token_from_the_users_library(mac, monkeypatch):
     monkeypatch.setattr(transfer, "guest_ipv4", lambda vm: "10.0.0.5")
     assert guest._connect("vm")[0] == "10.0.0.5"
-    assert mac["argv"] == [["sh", "-c", 'cat "$HOME/Library/Application Support/utm-mcp/token"']]
+    assert mac["argv"] == [["sh", "-c", 'cat "$HOME/Library/Application Support/guestpilot/token"']]
 
 
 def test_ssh_needs_a_user(monkeypatch):
-    monkeypatch.delenv("UTM_MCP_SSH_USER", raising=False)
-    with pytest.raises(utm.UtmError, match="UTM_MCP_SSH_USER"):
+    monkeypatch.delenv("GUESTPILOT_SSH_USER", raising=False)
+    with pytest.raises(utm.UtmError, match="GUESTPILOT_SSH_USER"):
         utm._ssh("vm", ["true"], 5)
 
 
 def test_ssh_quotes_argv_and_uses_the_key(monkeypatch):
-    monkeypatch.setenv("UTM_MCP_SSH_USER", "macos")
-    monkeypatch.setenv("UTM_MCP_SSH_KEY", "/k")
+    monkeypatch.setenv("GUESTPILOT_SSH_USER", "macos")
+    monkeypatch.setenv("GUESTPILOT_SSH_KEY", "/k")
     monkeypatch.setattr(utm, "ips", lambda vm: ["fe80::1", "10.0.0.7"])
     seen = {}
 
@@ -77,7 +92,7 @@ def test_ssh_quotes_argv_and_uses_the_key(monkeypatch):
 def test_mac_input_goes_to_the_helper_not_qmp(monkeypatch):
     import asyncio
 
-    from utm_mcp import qmp, server
+    from guestpilot import qmp, server
 
     calls = []
     monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("id1", vm, "started", "apple"))

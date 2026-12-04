@@ -10,7 +10,7 @@ import shlex
 import subprocess
 from pathlib import Path
 
-from .vms import ExecResult, Vm, VmError, check_snapshot, check_stop  # noqa: F401  (re-exported: callers and tests still say utm.Vm)
+from .vms import env, ExecResult, Vm, VmError, check_snapshot, check_stop  # noqa: F401  (re-exported: callers and tests still say utm.Vm)
 
 SEP = "\x1f"  # ASCII unit separator: never appears in VM names or command output in practice
 
@@ -184,16 +184,16 @@ def ips(vm: str) -> list[str]:
 
 
 def _ssh(vm: str, argv: list[str], timeout: float) -> ExecResult:
-    """Apple Virtualization guests have no guest agent: run over SSH as UTM_MCP_SSH_USER (key
-    UTM_MCP_SSH_KEY, else the usual ones; never a password). The host key is not pinned
+    """Apple Virtualization guests have no guest agent: run over SSH as GUESTPILOT_SSH_USER (key
+    GUESTPILOT_SSH_KEY, else the usual ones; never a password). The host key is not pinned
     (shortcut: a local VM whose address gets reused; pin it if the network isn't yours)."""
-    user = os.environ.get("UTM_MCP_SSH_USER")
+    user = env("SSH_USER")
     if not user:
-        raise UtmError("Apple-backend VMs have no guest agent: enable Remote Login in the guest, authorize a key and set UTM_MCP_SSH_USER (and UTM_MCP_SSH_KEY)")
+        raise UtmError("Apple-backend VMs have no guest agent: enable Remote Login in the guest, authorize a key and set GUESTPILOT_SSH_USER (and GUESTPILOT_SSH_KEY)")
     ip = next((i for i in ips(vm) if "." in i), None)
     if ip is None:
         raise UtmError("the guest reports no IPv4 address")
-    key = os.environ.get("UTM_MCP_SSH_KEY")
+    key = env("SSH_KEY")
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
            "-o", "LogLevel=ERROR", "-o", f"ConnectTimeout={min(int(timeout), 15)}",
            *(["-i", key, "-o", "IdentitiesOnly=yes"] if key else []), f"{user}@{ip}", shlex.join(argv)]

@@ -5,7 +5,7 @@ import urllib.request
 
 import pytest
 
-from utm_mcp import guest, keys, qmp, transfer, utm
+from guestpilot import guest, keys, qmp, transfer, utm
 
 
 def test_combos_for_maps_case_symbols_and_whitespace():
@@ -152,3 +152,12 @@ def test_send_keys_waits_for_the_guest_to_drain_the_queue(monkeypatch):
     monkeypatch.setattr(qmp.time, "sleep", slept.append)
     qmp.send_keys("vm", ["a"] * 100)
     assert slept[0] >= 100 * qmp.DRAIN_PER_COMBO - 0.5
+
+
+def test_env_prefers_the_new_name_and_falls_back_to_the_old(monkeypatch):
+    from guestpilot import vms
+    monkeypatch.delenv("GUESTPILOT_SSH_USER", raising=False)
+    monkeypatch.setenv("UTM_MCP_SSH_USER", "old")
+    assert vms.env("SSH_USER") == "old"
+    monkeypatch.setenv("GUESTPILOT_SSH_USER", "new")
+    assert vms.env("SSH_USER") == "new"

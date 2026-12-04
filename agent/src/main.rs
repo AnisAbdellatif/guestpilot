@@ -1,4 +1,4 @@
-//! utm-helper: in-guest helper for Windows, Linux and macOS (launchd LaunchAgent, no supervisor). See README.md.
+//! guestpilot-agent: in-guest helper for Windows, Linux and macOS (launchd LaunchAgent, no supervisor). See README.md.
 //! `--supervise` (SYSTEM service / root systemd unit) keeps a `--session` child (SYSTEM in the
 //! user's session / root with the session's display env) alive; the child serves HTTP. On other
 //! hosts the crate builds just so the pure modules can be tested.
@@ -61,7 +61,7 @@ fn main() {
             None => std::process::exit(2),
         },
         _ => {
-            eprintln!("usage: utm-helper --supervise | --session | --job <id>");
+            eprintln!("usage: guestpilot-agent --supervise | --session | --job <id>");
             std::process::exit(2);
         }
     }

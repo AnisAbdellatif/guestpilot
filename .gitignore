@@ -3,8 +3,8 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .cldr-cache/
-src/utm_mcp/bin/
-helper/target/
+src/guestpilot/bin/
+agent/target/
 
 # tokenade — per-project cache / scaffold flag / dedup refs
 .tokenade/

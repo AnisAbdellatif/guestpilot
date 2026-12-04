@@ -4,7 +4,7 @@ import base64
 import pytest
 from mcp.server.mcpserver import Image
 
-from utm_mcp import desktop, guest, qmp, utm, vms
+from guestpilot import desktop, guest, qmp, utm, vms
 
 
 @pytest.fixture
@@ -66,7 +66,7 @@ def test_run_user_passes_as_on_the_wire(monkeypatch):
 
 
 def test_uac_tool_is_registered():
-    from utm_mcp import server
+    from guestpilot import server
 
     assert "vm_uac" in {t.name for t in asyncio.run(server.mcp.list_tools())}
 

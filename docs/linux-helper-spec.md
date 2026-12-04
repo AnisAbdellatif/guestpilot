@@ -1,4 +1,6 @@
-# Linux guest support for utm-helper: spec
+# Linux guest support for guestpilot-agent: spec
+
+Formerly utm-mcp: re-run `vm_helper_install` on each VM; it removes the old agent.
 
 Goal: the same helper (same HTTP API, same token auth, same Python tools) on Linux guests.
 Target: X11 desktops (Xubuntu/XFCE is the test VM). Wayland: everything except screenshots and
@@ -22,9 +24,9 @@ Out of scope (name only): AT-SPI UI tree, polkit prompts, Wayland capture (porta
 
 ## Process model (Linux)
 
-Mirrors Windows. One static binary `utm-helper` (musl), modes `--supervise` / `--session`.
+Mirrors Windows. One static binary `guestpilot-agent` (musl), modes `--supervise` / `--session`.
 
-- `--supervise`: run by systemd unit `utm-mcp-helper.service` as root (`Restart=always`). No listener.
+- `--supervise`: run by systemd unit `guestpilot-agent.service` as root (`Restart=always`). No listener.
   Every 2 s: `key = session::graphical()` (see below; `None` = no graphical login). With no live
   child, or a changed key (session id), it starts `--session` child: root, `env_clear()` then the
   session's env vars `DISPLAY XAUTHORITY XDG_SESSION_TYPE WAYLAND_DISPLAY XDG_RUNTIME_DIR
@@ -32,7 +34,7 @@ Mirrors Windows. One static binary `utm-helper` (musl), modes `--supervise` / `-
   No mutex (systemd keeps one supervisor; the port is the child's lock).
 - `--session`: root, HTTP on `0.0.0.0:47123`, same bind retry. Because its env carries DISPLAY and
   XAUTHORITY, every X11 call (`x11rb::connect(None)`, arboard) just works.
-- Files: `/var/lib/utm-mcp/` (0700 root): `utm-helper`, `token` (0600), `jobs/`.
+- Files: `/var/lib/guestpilot/` (0700 root): `guestpilot-agent`, `token` (0600), `jobs/`.
 
 ## Part A: desktop-kit (repo `~/dev/desktop-kit`, bump to 0.3.0)
 
@@ -100,9 +102,9 @@ Keep the existing Windows API untouched. Update README module table.
    `cargo clippy --target aarch64-unknown-linux-musl --all-features -- -D warnings`, and the Windows
    `cargo xwin clippy` lines from the README must stay green. Commit locally. Do not push or tag.
 
-## Part B: helper (repo `utm-mcp/helper`, bump to 0.4.0)
+## Part B: helper (repo `guestpilot/helper`, bump to 0.4.0)
 
-Dev dependency switch: in `helper/Cargo.toml` add
+Dev dependency switch: in `agent/Cargo.toml` add
 `[patch."https://github.com/AnisAbdellatif/desktop-kit"] desktop-kit = { path = "../../desktop-kit" }`
 and bump the tag to `v0.3.0` (the user pushes the tag later; then the patch is removed).
 `[target.'cfg(target_os = "linux")'.dependencies] arboard = { version = "3", default-features = false }`.
@@ -116,29 +118,29 @@ and bump the tag to `v0.3.0` (the user pushes the tag later; then the patch is r
   `graphical().map(|g| g.id)`) and `start_child()` (Linux: `Command` on `std::env::current_exe()`
   `--session` with the env described above).
 - `run.rs` / `job.rs`: only the token line differs (`for_session(who)` on Linux).
-- `jobfiles.rs`: `DIR` = `/var/lib/utm-mcp/jobs` on Linux; file mode 0600.
+- `jobfiles.rs`: `DIR` = `/var/lib/guestpilot/jobs` on Linux; file mode 0600.
 - `info.rs`: per-OS body, both add `"os"`.
 - `wait.rs`: `process_gone` on Linux = `/proc/<pid>` missing or state `Z`; `for=uac` → 422 on Linux.
 - `close.rs`: Linux variant as in the scope table (reuse `check::close_selector`, `close_timeout`).
 - `clip.rs`: Linux keeps one `static CLIP: Mutex<Option<Clipboard>>` alive (X11 selection is lost when
   the owner drops it).
-- `scripts/build_helper.sh`: also build `aarch64-unknown-linux-musl` and `x86_64-unknown-linux-musl` with
+- `scripts/build_agent.sh`: also build `aarch64-unknown-linux-musl` and `x86_64-unknown-linux-musl` with
   `CARGO_TARGET_<T>_LINKER=rust-lld` (verified to work on this Mac) and copy to
-  `src/utm_mcp/bin/utm-helper-linux-{arm64,x64}`.
+  `src/guestpilot/bin/guestpilot-agent-linux-{arm64,x64}`.
 - README: Linux process model, endpoint table notes, status codes (422s), build line.
 - Checks: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`, the two
   `cargo xwin clippy` targets, and `cargo clippy --target aarch64-unknown-linux-musl -- -D warnings`.
 
-## Part C: Python (`src/utm_mcp`)
+## Part C: Python (`src/guestpilot`)
 
-- `guest.py`: `LINUX_DIR = "/var/lib/utm-mcp"`, `UNIT = "utm-mcp-helper"`.
-  - `_connect`: Windows path as today; else `cat /var/lib/utm-mcp/token`.
+- `guest.py`: `LINUX_DIR = "/var/lib/guestpilot"`, `UNIT = "guestpilot-agent"`.
+  - `_connect`: Windows path as today; else `cat /var/lib/guestpilot/token`.
   - `install_helper`: if not Windows → `_install_linux`: arch from `uname -m` (`aarch64`→arm64,
-    `x86_64`→x64, else error); binary `bin/utm-helper-linux-<arch>`. Prepare via `/bin/sh -c`:
-    `systemctl stop utm-mcp-helper 2>/dev/null; pkill -x utm-helper; umask 077; mkdir -p DIR/jobs; chmod 700 DIR;`
+    `x86_64`→x64, else error); binary `bin/guestpilot-agent-linux-<arch>`. Prepare via `/bin/sh -c`:
+    `systemctl stop guestpilot-agent 2>/dev/null; pkill -x guestpilot-agent; umask 077; mkdir -p DIR/jobs; chmod 700 DIR;`
     token generated *in the guest* (`head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > DIR/token`)
     so it never sits on a command line; push the binary with `transfer.transfer`, `chmod 700`; write the
-    unit file (`ExecStart=DIR/utm-helper --supervise`, `Restart=always`, `RestartSec=2`,
+    unit file (`ExecStart=DIR/guestpilot-agent --supervise`, `Restart=always`, `RestartSec=2`,
     `WantedBy=multi-user.target`, `After=systemd-logind.service`), `systemctl daemon-reload && systemctl enable --now`.
     Same 15 s `/info` poll and message as Windows.
 - `desktop.py`: docstrings say which tools work on Linux (see scope); `vm_run_user` explains Linux
@@ -154,7 +156,7 @@ and bump the tag to `v0.3.0` (the user pushes the tag later; then the patch is r
 
 ## Part D: verify on the Xubuntu VM
 
-Build (`scripts/build_helper.sh`), start `Xubuntu`, `guest.install_helper`, then exercise from
+Build (`scripts/build_agent.sh`), start `Xubuntu`, `guest.install_helper`, then exercise from
 `uv run python` (osascript needs the sandbox off): `/info`, `vm_run_user` (user/admin/system, `id`
 output), `vm_windows`, `vm_window` focus/maximize/minimize/restore, helper screenshot full + `hwnd`,
 clipboard set/get, `vm_ps`, `vm_kill`, job start/log/stop, `vm_wait` window + process_exit, `vm_close`
