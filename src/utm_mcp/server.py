@@ -182,16 +182,22 @@ async def vm_layout(vm: str) -> str:
 
 @mcp.tool()
 async def vm_paste(vm: str, text: str) -> str:
-    """Puts text (any Unicode, any length) on the logged-in user's clipboard and presses Ctrl+V
-    in the focused window. Windows and Linux (X11) guests, needs vm_helper_install once."""
+    """Puts text (any Unicode, any length) on the logged-in user's clipboard and presses
+    Ctrl+V / Cmd+V in the focused window in one helper call; works on Windows, Linux (X11) and
+    macOS guests (needs vm_helper_install once)."""
     v = await _run(utm.find, vm)
-    await _run(guest.set_clipboard, v.id, text)
-    if await _run(guest.is_mac, v.id):
-        await _run(guest.call, v.id, "POST", "/input", {"action": "key", "combos": ["cmd-v"]})
-        return f"pasted {len(text)} characters"
-    layout, _ = await _run(guest.layout, v.id)
-    await _run(qmp.send_keys, v.id, ["ctrl-" + keys.combos_for("v", layout)[0]])
-    return f"pasted {len(text)} characters"
+    try:
+        r = await _run(guest.call, v.id, "POST", "/paste", {"text": text})
+    except guest.HelperError as e:
+        if e.code == 404:
+            raise utm.UtmError(
+                "the guest helper is too old for vm_paste: run vm_helper_install"
+            ) from e
+        raise
+    msg = f"pasted {len(text)} characters"
+    if r.get("clipboard_changed"):
+        msg += " (warning: the clipboard changed right after the paste; check the result)"
+    return msg
 
 
 @mcp.tool()

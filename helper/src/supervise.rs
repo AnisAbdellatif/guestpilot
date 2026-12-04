@@ -6,10 +6,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use windows::core::w;
+
 #[cfg(windows)]
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-#[cfg(windows)]
-use windows::Win32::System::Threading::CreateMutexW;
+use crate::single;
 
 const TICK: Duration = Duration::from_secs(2);
 const QUICK: Duration = Duration::from_secs(10);
@@ -52,14 +51,6 @@ fn spawn_child(key: &Key) -> Option<Proc> {
 
 #[cfg(target_os = "linux")]
 fn spawn_child(_: &Key) -> Option<Proc> {
-    const VARS: [&str; 6] = [
-        "DISPLAY",
-        "XAUTHORITY",
-        "XDG_SESSION_TYPE",
-        "WAYLAND_DISPLAY",
-        "XDG_RUNTIME_DIR",
-        "DBUS_SESSION_BUS_ADDRESS",
-    ];
     // re-read: the env belongs to the session, a child must see the current one
     let g = desktop_kit::session::graphical();
     let mut cmd = std::process::Command::new(std::env::current_exe().ok()?);
@@ -68,8 +59,9 @@ fn spawn_child(_: &Key) -> Option<Proc> {
         "PATH",
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     );
-    for (k, v) in g.iter().flat_map(|g| &g.env) {
-        if VARS.contains(&k.as_str()) {
+    if let Some(g) = g {
+        for (k, v) in crate::sessenv::sanitize(g.uid, &g.env, std::path::Path::new("/run/utm-mcp"))
+        {
             cmd.env(k, v);
         }
     }
@@ -99,10 +91,9 @@ fn stop(p: &mut Proc) {
 
 pub fn run() {
     #[cfg(windows)]
-    let _instance = match unsafe { CreateMutexW(None, true, w!("Global\\utm-helper-supervisor")) } {
-        Ok(h) if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS => h,
-        Ok(_) => return,
-        Err(_) => std::process::exit(1),
+    let _instance = match single::acquire(w!("Global\\utm-helper-supervisor")) {
+        single::Instance::First(h) => h,
+        single::Instance::Running => return,
     };
     let (mut child, mut quick, mut hold) = (None::<Child>, 0, Instant::now());
     loop {

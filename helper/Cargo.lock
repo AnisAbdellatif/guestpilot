@@ -1058,10 +1058,12 @@ name = "utm-helper"
 version = "0.5.0"
 dependencies = [
  "desktop-kit",
+ "libc",
  "serde",
  "serde_json",
  "tiny_http",
  "windows",
+ "x11rb",
 ]
 
 [[package]]

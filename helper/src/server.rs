@@ -5,11 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
+use crate::single;
+#[cfg(windows)]
 use windows::core::w;
-#[cfg(windows)]
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-#[cfg(windows)]
-use windows::Win32::System::Threading::CreateMutexW;
 
 use crate::api::{self, ApiErr};
 use crate::{auth, router};
@@ -91,10 +89,9 @@ pub fn run() {
     #[cfg(windows)]
     desktop_kit::display::set_dpi_aware();
     #[cfg(windows)]
-    let _instance = match unsafe { CreateMutexW(None, true, w!("Global\\utm-helper")) } {
-        Ok(h) if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS => h,
-        Ok(_) => return,
-        Err(_) => std::process::exit(1),
+    let _instance = match single::acquire(w!("Global\\utm-helper")) {
+        single::Instance::First(h) => h,
+        single::Instance::Running => return,
     };
     let token: Arc<str> = match std::fs::read_to_string(token_path()) {
         Ok(t) if !t.trim().is_empty() => t.trim().into(),
