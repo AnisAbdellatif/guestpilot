@@ -16,7 +16,6 @@ import hashlib
 import http.client
 import importlib.metadata
 import json
-import secrets
 import socket
 import threading
 import time

@@ -142,7 +142,7 @@ async def vm_reboot(vm: str, timeout: int = 300) -> dict:
             await asyncio.to_thread(utm.stop, vm, "force")
             forced = True
         await asyncio.sleep(2)
-    guest.forget(getattr(found, "id", vm))
+    guest.forget(found.id)
     await asyncio.to_thread(utm.start, vm)
     return {**await vm_ready(vm, timeout=timeout), "forced_off": forced}
 
