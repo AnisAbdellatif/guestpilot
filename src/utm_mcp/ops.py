@@ -137,12 +137,12 @@ async def vm_reboot(vm: str, timeout: int = 300) -> dict:
         except utm.UtmError:
             pass  # the guest can go down before the agent answers; the status loop below decides
     start, forced = _now(), False
-    while (await asyncio.to_thread(utm.find, vm)).status != "stopped":
+    while (found := await asyncio.to_thread(utm.find, vm)).status != "stopped":
         if not forced and _now() - start > 120:
             await asyncio.to_thread(utm.stop, vm, "force")
             forced = True
         await asyncio.sleep(2)
-    guest._conn.pop(vm, None)
+    guest.forget(getattr(found, "id", vm))
     await asyncio.to_thread(utm.start, vm)
     return {**await vm_ready(vm, timeout=timeout), "forced_off": forced}
 

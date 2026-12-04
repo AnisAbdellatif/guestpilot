@@ -12,11 +12,13 @@ On Linux the same helper (static musl binary) runs as root from the systemd unit
 """
 
 import hashlib
+import http.client
 import importlib.metadata
 import json
 import secrets
+import socket
+import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -184,6 +186,11 @@ if (Test-Path '{dir}') {{ 'dir still there' }} else {{ 'ok' }}
 _cache: dict[str, tuple[float, str, str]] = {}  # VM -> (time, layout, how it was found)
 CACHE_SECS = 60  # shortcut: a layout switch in the guest shows up within a minute; vm_layout refreshes
 _conn: dict[str, tuple[str, str]] = {}  # VM -> (guest IPv4, helper token)
+MAX_REPLY = 64 << 20  # above the largest legitimate screenshot PNG
+
+
+def forget(vm_id: str) -> None:
+    _conn.pop(vm_id, None)
 
 
 def _ps(vm: str, script: str, timeout: float = 30) -> str:
@@ -224,44 +231,98 @@ def _connect(vm: str) -> tuple[str, str]:
     return transfer.guest_ipv4(vm), r.stdout.strip()
 
 
-def _error(e: urllib.error.HTTPError) -> HelperError:
+def _error(status: int, reason: str, body: bytes) -> HelperError:
     try:
-        body = json.loads(e.read())
-        extra = {k: v for k, v in body.items() if k != "error"}
-        detail = f"{body.get('error', body)}" + (f" {json.dumps(extra)}" if extra else "")
+        parsed = json.loads(body)
+        extra = {k: v for k, v in parsed.items() if k != "error"}
+        detail = f"{parsed.get('error', parsed)}" + (f" {json.dumps(extra)}" if extra else "")
     except (ValueError, AttributeError):
-        detail = e.reason
-    return HelperError(f"helper {e.code}: {detail}", e.code)
+        detail = reason
+    return HelperError(f"helper {status}: {detail[:2000]}", status)
 
 
 def call_with_headers(
     vm: str, method: str, path: str, body: dict | None = None, query: dict | None = None, timeout: float = 60
 ) -> tuple[dict | bytes, dict[str, str]]:
-    """One helper request; the JSON reply as a dict, anything else (a PNG) as bytes, plus headers.
-    A 401 or a connection failure drops the cached address and token and retries once."""
+    """One helper request with total deadline, 64 MiB reply cap, no redirects and no proxy; retries once on 401 or connection error."""
+    path_q = path + (f"?{urllib.parse.urlencode(query)}" if query else "")
+    data = None if body is None else json.dumps(body).encode()
     for attempt in (0, 1):
         if vm not in _conn:
             _conn[vm] = _connect(vm)
         ip, token = _conn[vm]
-        url = f"http://{ip}:{PORT}{path}" + (f"?{urllib.parse.urlencode(query)}" if query else "")
-        data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(url, data, {"Authorization": f"Bearer {token}"}, method=method)
+        headers = {"Authorization": f"Bearer {token}"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        t0 = time.monotonic()
+        conn = http.client.HTTPConnection(ip, PORT, timeout=timeout)
+        expired, done, stop, r = threading.Event(), threading.Event(), None, None
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                raw, kind, headers = r.read(), r.headers.get_content_type(), dict(r.headers.items())
-            return (json.loads(raw) if kind == "application/json" else raw), headers
-        except urllib.error.HTTPError as e:
-            if e.code != 401 or attempt:
-                raise _error(e) from None
+            conn.connect()
+            sock = conn.sock  # own reference: getresponse() clears conn.sock on Connection: close / HTTP/1.0
+
+            def _expire():
+                if done.is_set():
+                    return
+                expired.set()
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+            stop = threading.Timer(max(0.0, timeout - (time.monotonic() - t0)), _expire)
+            stop.start()
+            conn.request(method, path_q, data, headers)
+            r = conn.getresponse()
+            if r.status == 401 and not attempt:
+                _conn.pop(vm, None)
+                continue
+            if r.status >= 300 or r.status < 200:
+                err_body = r.read(65536)
+                if expired.is_set():
+                    _conn.pop(vm, None)
+                    raise HelperError(f"helper did not answer within {timeout:.0f}s")
+                raise _error(r.status, r.reason, err_body)
+            try:
+                cl = int(r.getheader("Content-Length") or 0)
+            except ValueError:
+                cl = 0
+            if cl > MAX_REPLY:
+                raise HelperError("helper reply too large")
+            raw = r.read(MAX_REPLY + 1)
+            if len(raw) > MAX_REPLY:
+                raise HelperError("helper reply too large")
+            if expired.is_set() or (r.length or 0) > 0:  # read(amt) returns a short body silently
+                if expired.is_set():
+                    _conn.pop(vm, None)
+                raise HelperError(f"helper did not answer within {timeout:.0f}s")
+            if r.msg.get_content_type() == "application/json":
+                try:
+                    out = json.loads(raw)
+                except ValueError as e:
+                    raise HelperError(f"helper returned invalid JSON: {e}") from None
+            else:
+                out = raw
+            return out, dict(r.getheaders())
+        except http.client.HTTPException as e:
+            if expired.is_set():
+                _conn.pop(vm, None)
+                raise HelperError(f"helper did not answer within {timeout:.0f}s") from None
+            raise HelperError(f"helper reply cut off: {type(e).__name__}") from None
+        except OSError as e:
             _conn.pop(vm, None)
-        except urllib.error.URLError as e:
-            _conn.pop(vm, None)
-            if isinstance(e.reason, TimeoutError):
+            if expired.is_set() or isinstance(e, TimeoutError):
                 raise HelperError(f"helper did not answer within {timeout:.0f}s") from None
             if attempt:
-                raise HelperError(NOT_RUNNING if isinstance(e.reason, ConnectionRefusedError) else f"cannot reach the helper at {ip}: {e.reason}") from None
-        except TimeoutError:
-            raise HelperError(f"helper did not answer within {timeout:.0f}s") from None
+                raise HelperError(NOT_RUNNING if isinstance(e, ConnectionRefusedError) else f"cannot reach the helper at {ip}: {e}") from None
+        finally:
+            done.set()
+            if stop:
+                stop.cancel()
+            if r is not None:
+                r.close()
+            conn.close()
     raise HelperError(NOT_RUNNING)  # unreachable: the second attempt returns or raises
 
 

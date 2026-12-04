@@ -60,6 +60,7 @@ async def vm_start(vm: str, wait_for_agent: bool = True, timeout: int = 180) -> 
     """Starts (or resumes) a VM by name or UUID. With wait_for_agent, returns once the guest
     agent answers, i.e. once vm_exec will work."""
     await _run(utm.start, vm)
+    guest.forget((await _run(utm.find, vm)).id)
     if not wait_for_agent:
         return "started"
     deadline = time.monotonic() + timeout
@@ -77,6 +78,7 @@ async def vm_start(vm: str, wait_for_agent: bool = True, timeout: int = 180) -> 
 async def vm_stop(vm: str, method: str = "request") -> str:
     """Stops a VM. method: request (guest shutdown), force (power off), kill (kill QEMU)."""
     await _run(utm.stop, vm, method)
+    guest.forget((await _run(utm.find, vm)).id)
     return "stop sent"
 
 
@@ -251,6 +253,8 @@ async def vm_snapshot(vm: str, action: str, name: str = "") -> str:
     """Snapshots: action list | create | restore | delete. A running QEMU VM is saved with its
     running state. delete has no confirmation."""
     out = await _run(utm.snapshots, vm, action, name)
+    if action == "restore":
+        guest.forget((await _run(utm.find, vm)).id)
     return out or ("no snapshots" if action == "list" else "done")
 
 
