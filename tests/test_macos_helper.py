@@ -53,19 +53,21 @@ def test_connect_reads_the_token_from_the_users_library(mac, monkeypatch):
     assert mac["argv"] == [["sh", "-c", 'cat "$HOME/Library/Application Support/utm-mcp/token"']]
 
 
-def test_ssh_needs_a_user(monkeypatch):
+def test_ssh_needs_a_user(monkeypatch, tmp_path):
+    monkeypatch.setattr(utm, "STATE_DIR", tmp_path)
     monkeypatch.delenv("UTM_MCP_SSH_USER", raising=False)
     with pytest.raises(utm.UtmError, match="UTM_MCP_SSH_USER"):
         utm._ssh("vm", ["true"], 5)
 
 
-def test_ssh_quotes_argv_and_uses_the_key(monkeypatch):
+def test_ssh_quotes_argv_and_uses_the_key(monkeypatch, tmp_path):
+    monkeypatch.setattr(utm, "STATE_DIR", tmp_path)
     monkeypatch.setenv("UTM_MCP_SSH_USER", "macos")
     monkeypatch.setenv("UTM_MCP_SSH_KEY", "/k")
     monkeypatch.setattr(utm, "ips", lambda vm: ["fe80::1", "10.0.0.7"])
     seen = {}
 
-    def capped(cmd, timeout):
+    def capped(cmd, timeout, input=None):
         seen["cmd"] = cmd
         return utm.ExecResult(3, "out", "err", False)
 
@@ -74,6 +76,9 @@ def test_ssh_quotes_argv_and_uses_the_key(monkeypatch):
     assert (r.exit_code, r.stdout, r.stderr) == (3, "out", "err")
     assert seen["cmd"][-2:] == ["macos@10.0.0.7", "sh -c 'echo '\"'\"'a b'\"'\"''"]
     assert "-i" in seen["cmd"] and "BatchMode=yes" in seen["cmd"]
+    assert "HostKeyAlias=utm-vm" in seen["cmd"]
+    assert "StrictHostKeyChecking=accept-new" in seen["cmd"]
+    assert f"UserKnownHostsFile={tmp_path / 'known_hosts'}" in seen["cmd"]
 
 
 def test_mac_input_goes_to_the_helper_not_qmp(monkeypatch):
