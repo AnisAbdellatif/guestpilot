@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import http.client
 import json
 import socket
 import ssl
@@ -334,3 +335,165 @@ def test_forget_and_lifecycle_clear_resolved_vm_id(monkeypatch):
     asyncio.run(server.vm_snapshot("box", "restore", "snap1"))
     assert "uuid-2" not in guest._conn
     guest._conn.clear()
+
+
+def _fake_https_conn(cert_der: bytes, *, on_connect=None, on_request=None, on_getresponse=None, reply: bytes = b'{"ok":true}'):
+    class FakeSock:
+        def getpeercert(self, binary_form=False):
+            return cert_der
+
+        def shutdown(self, how):
+            pass
+
+    class FakeMsg:
+        def get_content_type(self):
+            return "application/json"
+
+    class FakeResp:
+        status = 200
+        reason = "OK"
+        msg = FakeMsg()
+        length = 0
+
+        def getheader(self, name):
+            return str(len(reply)) if name == "Content-Length" else None
+
+        def read(self, amt):
+            return reply
+
+        def getheaders(self):
+            return [("Content-Type", "application/json")]
+
+        def close(self):
+            pass
+
+    class FakeConn:
+        def __init__(self, host, port, timeout=None, context=None):
+            self.sock = None
+
+        def connect(self):
+            if on_connect:
+                on_connect()
+            self.sock = FakeSock()
+
+        def request(self, method, url, body=None, headers=None):
+            if on_request:
+                on_request(method, url)
+
+        def getresponse(self):
+            if on_getresponse:
+                on_getresponse()
+            return FakeResp()
+
+        def close(self):
+            pass
+
+    return FakeConn
+
+
+@pytest.mark.parametrize("fail_at", ["request", "getresponse"])
+def test_post_does_not_retry_after_send_oserror_while_get_and_put_do(monkeypatch, fail_at):
+    cert_der = ssl.PEM_cert_to_DER_cert(_CERT.read_text())
+    state = {"connects": 0, "requests": [], "fail_calls": 0, "max_fails": 1}
+    monkeypatch.setattr(guest, "_connect", lambda vm: state.__setitem__("connects", state["connects"] + 1) or ("10.0.0.5", "tok1", _FP))
+
+    def on_request(method, url):
+        state["requests"].append((method, url))
+        if fail_at == "request" and state["fail_calls"] < state["max_fails"]:
+            state["fail_calls"] += 1
+            raise ConnectionResetError("connection reset during send")
+
+    def on_getresponse():
+        if fail_at == "getresponse" and state["fail_calls"] < state["max_fails"]:
+            state["fail_calls"] += 1
+            raise ConnectionResetError("connection reset reading reply")
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", _fake_https_conn(cert_der, on_request=on_request, on_getresponse=on_getresponse))
+    guest._conn.clear()
+    try:
+        # POST must fail immediately without retrying once conn.request was reached.
+        state["max_fails"] = 2
+        with pytest.raises(guest.HelperError, match="cannot reach the helper"):
+            guest.call("vm", "POST", "/run", {"argv": ["id"]}, timeout=2.0)
+        assert state["requests"] == [("POST", "/run")]
+        assert state["connects"] == 1
+        assert "vm" not in guest._conn
+
+        # Idempotent GET and PUT still retry once on attempt 0.
+        for method, path, body in (("GET", "/info", None), ("PUT", "/clipboard", {"text": "hi"})):
+            state.update(connects=0, requests=[], fail_calls=0, max_fails=1)
+            guest._conn.clear()
+            assert guest.call("vm", method, path, body, timeout=2.0) == {"ok": True}
+            assert state["requests"] == [(method, path), (method, path)]
+            assert state["connects"] == 2
+    finally:
+        guest._conn.clear()
+
+
+def test_post_retries_once_on_pre_send_connect_oserror(monkeypatch):
+    cert_der = ssl.PEM_cert_to_DER_cert(_CERT.read_text())
+    state = {"connect_calls": 0, "requests": []}
+    monkeypatch.setattr(guest, "_connect", lambda vm: ("10.0.0.5", "tok1", _FP))
+
+    def on_connect():
+        state["connect_calls"] += 1
+        if state["connect_calls"] == 1:
+            raise ConnectionRefusedError("not listening yet")
+
+    monkeypatch.setattr(
+        http.client,
+        "HTTPSConnection",
+        _fake_https_conn(
+            cert_der,
+            on_connect=on_connect,
+            on_request=lambda m, u: state["requests"].append((m, u)),
+            reply=b'{"pid":42}',
+        ),
+    )
+    guest._conn.clear()
+    try:
+        assert guest.call("vm", "POST", "/run", {"argv": ["id"]}, timeout=2.0) == {"pid": 42}
+        assert state["connect_calls"] == 2
+        assert state["requests"] == [("POST", "/run")]
+    finally:
+        guest._conn.clear()
+
+
+def test_post_keeps_401_and_pin_mismatch_retries(raw_server, monkeypatch):
+    _, state = raw_server
+    seen = []
+
+    def dispatch(conn, stop):
+        req = _read_request(conn)
+        if not req:
+            return
+        head, _, rest = req.partition(b"\r\n\r\n")
+        cl = 0
+        for line in head.split(b"\r\n"):
+            if line.lower().startswith(b"content-length:"):
+                cl = int(line.split(b":", 1)[1].strip())
+        while len(rest) < cl:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+        seen.append(head)
+        if b"Bearer tok-new" not in head:
+            body = b'{"error":"unauthorized"}'
+            conn.sendall(f"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+        else:
+            body = b'{"pid":7}'
+            conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+
+    state["handler"] = dispatch
+    conns = iter([("127.0.0.1", "tok-old", _FP), ("127.0.0.1", "tok-new", _FP)])
+    monkeypatch.setattr(guest, "_connect", lambda vm: next(conns))
+    guest._conn.clear()
+    assert guest.call("vm", "POST", "/run", {"argv": ["id"]}, timeout=2.0) == {"pid": 7}
+    assert len(seen) == 2
+
+    seen.clear()
+    conns = iter([("127.0.0.1", "tok-new", "0" * 64), ("127.0.0.1", "tok-new", _FP)])
+    guest._conn.clear()
+    assert guest.call("vm", "POST", "/run", {"argv": ["id"]}, timeout=2.0) == {"pid": 7}
+    assert len(seen) == 1

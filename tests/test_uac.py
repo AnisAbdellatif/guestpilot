@@ -107,3 +107,27 @@ def test_uac_probes_the_helper_briefly_before_the_long_wait(keys, monkeypatch):
     monkeypatch.setattr(guest, "call", call)
     assert asyncio.run(desktop.vm_uac("vm", "deny"))["via"] == "qmp"
     assert calls == [("/info", 3)] and keys == [["esc"]]
+
+
+@pytest.mark.parametrize(
+    "uac_error",
+    [
+        guest.HelperError("helper 500: internal error", 500),
+        guest.HelperError("helper did not answer within 40s", None),
+    ],
+)
+def test_uac_does_not_fall_back_to_qmp_when_info_succeeded(keys, monkeypatch, uac_error):
+    calls = []
+
+    def call(vm, method, path, body=None, query=None, timeout=60):
+        calls.append((method, path, timeout))
+        if path == "/info":
+            return {"session": "uac"}
+        raise uac_error
+
+    monkeypatch.setattr(guest, "call", call)
+    with pytest.raises(guest.HelperError) as exc:
+        asyncio.run(desktop.vm_uac("vm", "allow", timeout=10))
+    assert exc.value is uac_error
+    assert calls == [("GET", "/info", 3), ("POST", "/uac", 40)]
+    assert keys == []
