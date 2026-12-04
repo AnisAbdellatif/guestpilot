@@ -1,5 +1,6 @@
 import hashlib
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -59,7 +60,10 @@ def test_prepare_and_uninstall_scripts_reparse_and_owner_hardening():
     assert "ReparsePoint" in uninstalled
     assert rf"[IO.Directory]::Delete('{guest.DIR}', $false)" in uninstalled
     assert rf'cmd /c rd /s /q "{guest.DIR}"' in uninstalled
-    assert f"if (Test-Path '{guest.DIR}') {{ 'dir still there' }} else {{ 'ok' }}" in uninstalled
+    assert f"if (Test-Path '{guest.DIR}') {{ 'dir still there' }}" in uninstalled
+    assert f"elseif (Get-ScheduledTask -TaskName '{guest.TASK}') {{ 'task still there' }}" in uninstalled
+    assert "elseif (Get-NetFirewallRule -DisplayName utm-helper) { 'firewall rule still there' }" in uninstalled
+    assert "else { 'ok' }" in uninstalled
 
 
 @pytest.mark.parametrize(
@@ -252,3 +256,76 @@ def test_installers_do_not_start_when_verify_fails(monkeypatch, tmp_path, os_kin
         guest.install_helper("vm")
     assert started_or_signed == []
     assert not signed_copy_path.exists()
+
+
+def test_mac_uninstall_cleans_jobs_dir_only_when_owned_and_not_symlink(tmp_path):
+    script = guest._MAC_UNINSTALL.format(dir=guest.MAC_DIR, label=guest.MAC_LABEL)
+    assert 'j=/private/tmp/utm-mcp-jobs; [ -O "$j" ] && [ ! -L "$j" ] && rm -rf "$j"' in script
+    assert script.strip().endswith("echo ok")
+
+    # Exercise the exact shell condition against a temp directory, a symlink, and a missing path.
+    jobs_dir = tmp_path / "jobs-dir"
+    jobs_dir.mkdir()
+    (jobs_dir / "1.log").write_text("log")
+    r = subprocess.run(["/bin/sh", "-c", f'j="{jobs_dir}"; [ -O "$j" ] && [ ! -L "$j" ] && rm -rf "$j"; echo ok'], capture_output=True, text=True, check=True)
+    assert r.stdout.strip() == "ok" and not jobs_dir.exists()
+
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep").write_text("safe")
+    link = tmp_path / "jobs-link"
+    link.symlink_to(victim)
+    r = subprocess.run(["/bin/sh", "-c", f'j="{link}"; [ -O "$j" ] && [ ! -L "$j" ] && rm -rf "$j"; echo ok'], capture_output=True, text=True, check=True)
+    assert r.stdout.strip() == "ok" and link.is_symlink() and (victim / "keep").exists()
+
+    missing = tmp_path / "nonexistent"
+    r = subprocess.run(["/bin/sh", "-c", f'j="{missing}"; [ -O "$j" ] && [ ! -L "$j" ] && rm -rf "$j"; echo ok'], capture_output=True, text=True, check=True)
+    assert r.stdout.strip() == "ok"
+
+
+@pytest.mark.parametrize("fw_kind", ["ufw", "firewalld"])
+def test_linux_firewall_removes_stale_host_ip_rule_before_adding_new(tmp_path, fw_kind):
+    state_dir = tmp_path / "utm-mcp"
+    state_dir.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "fw.log"
+
+    if fw_kind == "ufw":
+        ufw = bin_dir / "ufw"
+        ufw.write_text(f"#!/bin/sh\necho \"ufw $*\" >> \"{log_file}\"\n[ \"$1\" = status ] && echo \"Status: active\"\nexit 0\n")
+        ufw.chmod(0o755)
+    else:
+        fwcmd = bin_dir / "firewall-cmd"
+        fwcmd.write_text(f"#!/bin/sh\necho \"firewall-cmd $*\" >> \"{log_file}\"\nexit 0\n")
+        fwcmd.chmod(0o755)
+
+    env = {"PATH": f"{bin_dir}:/bin:/usr/bin", "HOME": str(tmp_path)}
+
+    def run_fw(host: str) -> str:
+        script = guest._LINUX_FIREWALL.format(dir=str(state_dir), host=host, port=guest.PORT)
+        res = subprocess.run(["/bin/sh", "-c", script], env=env, capture_output=True, text=True, check=True)
+        assert res.stdout.strip() == "ok"
+        return (state_dir / "host_ip").read_text().strip()
+
+    assert run_fw("10.0.0.1") == "10.0.0.1"
+    log_first = log_file.read_text()
+    assert "delete" not in log_first and "remove-rich-rule" not in log_first
+
+    log_file.write_text("")
+    assert run_fw("10.0.0.1") == "10.0.0.1"
+    log_same = log_file.read_text()
+    assert "delete" not in log_same and "remove-rich-rule" not in log_same
+
+    log_file.write_text("")
+    assert run_fw("10.0.0.2") == "10.0.0.2"
+    lines = log_file.read_text().splitlines()
+    if fw_kind == "ufw":
+        del_idx = next(i for i, l in enumerate(lines) if "delete allow from 10.0.0.1 to any port 47123 proto tcp" in l)
+        add_idx = next(i for i, l in enumerate(lines) if "allow from 10.0.0.2 to any port 47123 proto tcp" in l)
+        assert del_idx < add_idx
+    else:
+        perm_del = next(i for i, l in enumerate(lines) if "--permanent --remove-rich-rule=rule family=ipv4 source address=10.0.0.1 port port=47123 protocol=tcp accept" in l)
+        live_del = next(i for i, l in enumerate(lines) if "firewall-cmd --remove-rich-rule=rule family=ipv4 source address=10.0.0.1 port port=47123 protocol=tcp accept" in l)
+        perm_add = next(i for i, l in enumerate(lines) if "--permanent --add-rich-rule=rule family=ipv4 source address=10.0.0.2 port port=47123 protocol=tcp accept" in l)
+        assert perm_del < perm_add and live_del < perm_add

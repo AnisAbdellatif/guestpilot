@@ -121,8 +121,16 @@ WantedBy=multi-user.target
 EOF
 """
 
-# Runs as root: admit the host's address when ufw or firewalld is active, and remember it for uninstall.
+# Runs as root: admit the host's address when ufw or firewalld is active, dropping any prior host_ip rule, and remember it for uninstall.
 _LINUX_FIREWALL = """
+old=$(cat {dir}/host_ip 2>/dev/null)
+if [ -n "$old" ] && [ "$old" != "{host}" ]; then
+  old_rule="rule family=ipv4 source address=$old port port={port} protocol=tcp accept"
+  command -v ufw >/dev/null && ufw delete allow from "$old" to any port {port} proto tcp >/dev/null 2>&1
+  if command -v firewall-cmd >/dev/null; then
+    firewall-cmd --permanent --remove-rich-rule="$old_rule" >/dev/null 2>&1; firewall-cmd --remove-rich-rule="$old_rule" >/dev/null 2>&1
+  fi
+fi
 rule='rule family=ipv4 source address={host} port port={port} protocol=tcp accept'
 if command -v ufw >/dev/null && ufw status | grep -q '^Status: active'; then
   ufw allow from {host} to any port {port} proto tcp >/dev/null && echo {host} > {dir}/host_ip && echo ok
@@ -194,7 +202,9 @@ umask 077; d="{dir}"; rm -f "$d/token" "$d/cert.pem" "$d/key.pem" && head -c 32 
 
 _MAC_UNINSTALL = """
 launchctl bootout gui/$(id -u)/{label} 2>/dev/null; pkill -x utm-helper
-rm -f "$HOME/Library/LaunchAgents/{label}.plist"; rm -rf "{dir}"; echo ok
+rm -f "$HOME/Library/LaunchAgents/{label}.plist"; rm -rf "{dir}"
+j=/private/tmp/utm-mcp-jobs; [ -O "$j" ] && [ ! -L "$j" ] && rm -rf "$j"
+echo ok
 """
 
 # Runs as SYSTEM: the reverse of _PREPARE + _START.
@@ -208,7 +218,7 @@ Get-NetFirewallRule -DisplayName utm-helper | Remove-NetFirewallRule
 Start-Sleep -Milliseconds 500
 $i = Get-Item -LiteralPath '{dir}' -Force
 if ($i -and ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{ [IO.Directory]::Delete('{dir}', $false) }} elseif ($i) {{ cmd /c rd /s /q "{dir}" }}
-if (Test-Path '{dir}') {{ 'dir still there' }} else {{ 'ok' }}
+if (Test-Path '{dir}') {{ 'dir still there' }} elseif (Get-ScheduledTask -TaskName '{task}') {{ 'task still there' }} elseif (Get-NetFirewallRule -DisplayName utm-helper) {{ 'firewall rule still there' }} else {{ 'ok' }}
 """
 
 _cache: dict[str, tuple[float, str, str]] = {}  # VM -> (time, layout, how it was found)
@@ -386,7 +396,7 @@ def _error(status: int, reason: str, body: bytes) -> HelperError:
 def call_with_headers(
     vm: str, method: str, path: str, body: dict | None = None, query: dict | None = None, timeout: float = 60
 ) -> tuple[dict | bytes, dict[str, str]]:
-    """One helper request with total deadline, 64 MiB reply cap, no redirects and no proxy; retries once on 401, pin mismatch or connection error."""
+    """One helper request with total deadline, 64 MiB reply cap, no redirects and no proxy; retries once on 401, pin mismatch or connection error (GET/PUT or before sending)."""
     path_q = path + (f"?{urllib.parse.urlencode(query)}" if query else "")
     data = None if body is None else json.dumps(body).encode()
     for attempt in (0, 1):
@@ -399,6 +409,7 @@ def call_with_headers(
         t0 = time.monotonic()
         conn = http.client.HTTPSConnection(ip, PORT, timeout=timeout, context=_TLS)
         expired, done, stop, r = threading.Event(), threading.Event(), None, None
+        sent = False
         try:
             conn.connect()
             der = conn.sock.getpeercert(binary_form=True)
@@ -425,6 +436,7 @@ def call_with_headers(
 
             stop = threading.Timer(max(0.0, timeout - (time.monotonic() - t0)), _expire)
             stop.start()
+            sent = True
             conn.request(method, path_q, data, headers)
             r = conn.getresponse()
             if r.status == 401 and not attempt:
@@ -466,7 +478,7 @@ def call_with_headers(
             _conn.pop(vm, None)
             if expired.is_set() or isinstance(e, TimeoutError):
                 raise HelperError(f"helper did not answer within {timeout:.0f}s") from None
-            if attempt:
+            if attempt or (sent and method not in ("GET", "PUT")):
                 raise HelperError(NOT_RUNNING if isinstance(e, ConnectionRefusedError) else f"cannot reach the helper at {ip}: {e}") from None
         finally:
             done.set()

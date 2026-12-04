@@ -113,3 +113,37 @@ def test_mac_input_goes_to_the_helper_not_qmp(monkeypatch):
     asyncio.run(server.vm_scroll("vm", 1, 2, -3))
     assert [c[2]["action"] for c in calls] == ["key", "type", "click", "scroll"]
     assert calls[2][2] == {"action": "click", "x": 5, "y": 6, "button": "right", "count": 2}
+
+
+def test_uninstall_macos_runs_script_clears_conn_and_drops_pin(mac, monkeypatch):
+    guest._set_pin("uuid-mac", _FIXTURE_FP)
+    guest._set_pin("uuid-other", "b" * 64)
+    guest._conn.clear()
+    guest._conn["vm"] = ("10.0.0.5", "tok", _FIXTURE_FP)
+    guest._conn["uuid-mac"] = ("10.0.0.5", "tok", _FIXTURE_FP)
+    guest._conn["uuid-other"] = ("10.0.0.6", "tok2", "b" * 64)
+    try:
+        out = guest.uninstall_helper("vm")
+        assert out.startswith("uninstalled")
+        assert len(mac["argv"]) == 1 and mac["argv"][0][:2] == ["/bin/sh", "-c"]
+        script = mac["argv"][0][2]
+        for part in (
+            "launchctl bootout gui/$(id -u)/com.utm-mcp.helper",
+            "pkill -x utm-helper",
+            'rm -f "$HOME/Library/LaunchAgents/com.utm-mcp.helper.plist"',
+            'rm -rf "$HOME/Library/Application Support/utm-mcp"',
+            'j=/private/tmp/utm-mcp-jobs; [ -O "$j" ] && [ ! -L "$j" ] && rm -rf "$j"',
+        ):
+            assert part in script
+        assert "vm" not in guest._conn
+        assert "uuid-mac" not in guest._conn
+        assert "uuid-other" in guest._conn
+        assert guest._load_pins() == {"uuid-other": "b" * 64}
+
+        guest._set_pin("uuid-mac", _FIXTURE_FP)
+        monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=60: utm.ExecResult(1, "", "denied", False))
+        with pytest.raises(utm.UtmError, match="uninstall failed"):
+            guest.uninstall_helper("vm")
+        assert guest._load_pins()["uuid-mac"] == _FIXTURE_FP
+    finally:
+        guest._conn.clear()

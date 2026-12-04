@@ -105,7 +105,9 @@ async def _push_pull(verb: str, vm: str, local: Path, guest_path: str, upload: b
 @mcp.tool()
 async def vm_push(vm: str, local_path: str, guest_path: str) -> str:
     """Copies a host file into the guest (over HTTP on the VM network; needs curl in the guest,
-    built into Windows 10+). guest_path is the full destination file path."""
+    built into Windows 10+). guest_path is the full destination file path. Guest-side curl runs
+    via the guest agent (SYSTEM on Windows, root dropping privileges to the path owner on Linux),
+    so avoid pushing through lower-trust directories."""
     local = Path(local_path).expanduser()
     if not local.is_file():
         raise utm.UtmError(f"{local} is not a file")
@@ -114,7 +116,9 @@ async def vm_push(vm: str, local_path: str, guest_path: str) -> str:
 
 @mcp.tool()
 async def vm_pull(vm: str, guest_path: str, local_path: str) -> str:
-    """Copies a guest file to the host (same mechanism as vm_push)."""
+    """Copies a guest file to the host (same mechanism as vm_push: guest-side curl runs via the
+    guest agent as SYSTEM on Windows or root dropping privileges to the path owner on Linux, so
+    avoid pulling through lower-trust directories)."""
     local = Path(local_path).expanduser()
     local.parent.mkdir(parents=True, exist_ok=True)
     return await _push_pull("pulled", vm, local, guest_path, upload=True)
@@ -224,8 +228,9 @@ async def vm_helper_install(vm: str) -> str:
 
 @mcp.tool()
 async def vm_helper_uninstall(vm: str) -> str:
-    """Removes the helper from a Windows or Linux guest: stops it, deletes the scheduled task / systemd
-    unit and the firewall rule vm_helper_install made, and the helper's folder (binary and token)."""
+    """Removes the helper from a Windows, Linux or macOS guest: stops it, deletes the scheduled
+    task / systemd unit / LaunchAgent and the firewall rule vm_helper_install made, and removes
+    the helper's files (binary, token, cert, and on macOS the jobs folder)."""
     return await _run(guest.uninstall_helper, (await _run(utm.find, vm)).id)
 
 
