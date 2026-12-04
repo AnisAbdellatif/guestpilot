@@ -566,7 +566,8 @@ def uninstall_helper(vm: str) -> str:
     else:
         _sh(vm, _LINUX_UNINSTALL.format(dir=LINUX_DIR, unit=UNIT, port=PORT), "uninstall")
     uuid = utm.find(vm).id
-    _conn.pop(uuid, None)
+    for k in (vm, uuid):  # _conn is keyed by whatever name or id the caller used
+        _conn.pop(k, None)
     _drop_pin(uuid)
     return "uninstalled: helper stopped, task/unit/agent, firewall rule and files removed"
 
