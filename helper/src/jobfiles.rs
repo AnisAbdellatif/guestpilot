@@ -110,10 +110,11 @@ pub fn put_err(dir: &Path, id: &str, e: &ApiErr) -> std::io::Result<()> {
 pub fn read_err(dir: &Path, id: &str) -> Option<ApiErr> {
     let v: serde_json::Value =
         serde_json::from_slice(&fs::read(path_in(dir, id, "err")).ok()?).ok()?;
-    Some(ApiErr::msg(
-        v["code"].as_u64()? as u16,
-        v["error"].as_str()?,
-    ))
+    let code = v["code"]
+        .as_u64()
+        .filter(|c| (400..=599).contains(c))
+        .map_or(500, |c| c as u16);
+    Some(ApiErr::msg(code, v["error"].as_str()?))
 }
 
 pub fn now_secs() -> u64 {
@@ -228,6 +229,33 @@ mod tests {
         let e = read_err(&d, ID).unwrap();
         assert_eq!((e.0, e.1["error"].as_str()), (400, Some("cannot start x")));
         assert!(read_err(&d, "20231114-221320-00ac").is_none());
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn read_err_clamps_invalid_status_codes() {
+        let d = scratch("err-code");
+        for (i, (raw, expected)) in [
+            ("{\"code\":400,\"error\":\"bad\"}", 400),
+            ("{\"code\":599,\"error\":\"edge\"}", 599),
+            ("{\"code\":0,\"error\":\"zero\"}", 500),
+            ("{\"code\":200,\"error\":\"ok\"}", 500),
+            ("{\"code\":399,\"error\":\"low\"}", 500),
+            ("{\"code\":600,\"error\":\"high\"}", 500),
+            ("{\"code\":70000,\"error\":\"huge\"}", 500),
+            ("{\"code\":-1,\"error\":\"neg\"}", 500),
+            ("{\"error\":\"missing\"}", 500),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("20231114-221320-{i:04x}");
+            put(&d, &id, "err", raw.as_bytes()).unwrap();
+            let e = read_err(&d, &id).unwrap();
+            assert_eq!(e.0, expected, "raw={raw}");
+        }
+        put(&d, "20231114-221320-ffff", "err", b"{\"code\":400}").unwrap();
+        assert!(read_err(&d, "20231114-221320-ffff").is_none());
         let _ = fs::remove_dir_all(d);
     }
 

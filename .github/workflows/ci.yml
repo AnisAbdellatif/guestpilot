@@ -3,13 +3,17 @@ on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
 jobs:
   python:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v5
-      - run: uv run pytest  # VM tests skip without UTM_TEST_VM / UTM_TEST_LINUX_VM
+      - run: uv run --locked pytest  # VM tests skip without UTM_TEST_VM / UTM_TEST_LINUX_VM
   helper:
     runs-on: ubuntu-latest
     env:
@@ -23,6 +27,8 @@ jobs:
         working-directory: helper
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -32,7 +38,7 @@ jobs:
           workspaces: helper
       - run: cargo install cargo-xwin --locked
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo clippy --target aarch64-unknown-linux-musl -- -D warnings
-      - run: cargo xwin clippy --target x86_64-pc-windows-msvc -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --target aarch64-unknown-linux-musl -- -D warnings
+      - run: cargo xwin clippy --locked --target x86_64-pc-windows-msvc -- -D warnings
+      - run: cargo test --locked

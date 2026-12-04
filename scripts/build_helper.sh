@@ -15,7 +15,7 @@ mkdir -p ../src/utm_mcp/bin
 for pair in aarch64:arm64 x86_64:x64; do
   arch="${pair%%:*}"; name="${pair##*:}"
   # ring forces plain clang on aarch64-pc-windows-msvc; clang-cl-style flags (/imsvc) break it
-  cargo xwin build --release --cross-compiler clang --target "$arch-pc-windows-msvc"
+  cargo xwin build --release --locked --cross-compiler clang --target "$arch-pc-windows-msvc"
   cp "target/$arch-pc-windows-msvc/release/utm-helper.exe" "../src/utm_mcp/bin/utm-helper-$name.exe"
 done
 # Linux guests: static musl, linked with rust-lld (no cross gcc needed)
@@ -25,11 +25,11 @@ fi
 CC_aarch64_unknown_linux_musl=clang CC_x86_64_unknown_linux_musl=clang \
   CFLAGS_x86_64_unknown_linux_musl="-nostdlibinc -DRING_CORE_NOSTDLIBINC=1 -ffreestanding" \
   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-  cargo build --release --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl
+  cargo build --release --locked --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl
 cp target/aarch64-unknown-linux-musl/release/utm-helper ../src/utm_mcp/bin/utm-helper-linux-arm64
 cp target/x86_64-unknown-linux-musl/release/utm-helper ../src/utm_mcp/bin/utm-helper-linux-x64
 # macOS guests (Apple Virtualization is arm64 only, but Intel Macs run x64): native cargo, needs the Xcode command line tools
-cargo build --release --target aarch64-apple-darwin --target x86_64-apple-darwin
+cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
 cp target/aarch64-apple-darwin/release/utm-helper ../src/utm_mcp/bin/utm-helper-macos-arm64
 cp target/x86_64-apple-darwin/release/utm-helper ../src/utm_mcp/bin/utm-helper-macos-x64
 # Developer ID signature + notarization (once: xcrun notarytool store-credentials utm-mcp ...). Skipped without the
