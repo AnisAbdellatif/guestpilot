@@ -223,7 +223,7 @@ def transfer(vm: str, local: Path, guest_path: str, upload: bool) -> int:
     try:
         r = result[0]
         if r.exit_code != 0:
-            if res.claimed:
+            if res.claimed and "410" in r.stderr:  # our claim went to someone else: curl got 410 Gone
                 raise utm.UtmError(_INTERCEPTED)
             raise utm.UtmError(f"guest curl failed (exit {r.exit_code}): {r.stderr.strip() or r.stdout.strip()}")
         if upload:

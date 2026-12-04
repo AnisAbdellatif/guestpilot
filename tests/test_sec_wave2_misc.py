@@ -202,6 +202,14 @@ def test_transfer_download_intercepted_vs_regular_failure(monkeypatch, tmp_path)
     with pytest.raises(utm.UtmError, match=r"guest curl failed \(exit 7\): no route"):
         transfer.transfer("vm", src, "/guest/f", upload=False)
 
+    def own_claim_then_write_error(vm, argv, timeout=60, input=None):
+        urllib.request.urlopen(input.strip()[len('url = "') : -1]).read()
+        return utm.ExecResult(23, "", "curl: (23) Failure writing output", False)
+
+    monkeypatch.setattr(utm, "execute", own_claim_then_write_error)
+    with pytest.raises(utm.UtmError, match=r"guest curl failed \(exit 23\)"):
+        transfer.transfer("vm", src, "/guest/f", upload=False)
+
 
 def test_ssh_pins_host_key_and_maps_changed_key_error(monkeypatch, tmp_path):
     monkeypatch.setattr(utm, "STATE_DIR", tmp_path)
