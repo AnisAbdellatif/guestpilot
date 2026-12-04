@@ -6,8 +6,10 @@ Arguments travel as argv, never interpolated into the script, so no quoting issu
 """
 
 import os
+import selectors
 import shlex
 import subprocess
+import time
 from dataclasses import dataclass
 
 SEP = "\x1f"  # ASCII unit separator: never appears in VM names or command output in practice
@@ -199,6 +201,39 @@ def ips(vm: str) -> list[str]:
     return [ip for ip in osa(_IP, vm).splitlines() if ip]
 
 
+MAX_OUT = 1 << 20  # per stream: beyond this the guest's output is dropped and ssh is killed
+
+
+def _capped(cmd: list[str], timeout: float) -> ExecResult:
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    bufs = {p.stdout.fileno(): bytearray(), p.stderr.fileno(): bytearray()}
+    deadline, full = time.monotonic() + timeout, False
+    with p, selectors.DefaultSelector() as sel:
+        for fd in bufs:
+            sel.register(fd, selectors.EVENT_READ)
+        while sel.get_map() and not full:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                p.kill()
+                p.wait()
+                return ExecResult(None, "", "still running after the timeout (the ssh session was dropped)", True)
+            for k, _ in sel.select(left):
+                chunk = os.read(k.fd, 65536)
+                if not chunk:
+                    sel.unregister(k.fd)
+                    continue
+                b = bufs[k.fd]
+                b += chunk[: MAX_OUT - len(b)]
+                full = full or len(b) >= MAX_OUT
+        if full:
+            p.kill()
+        code = p.wait()
+    out, err = (bytes(b).decode(errors="replace") for b in bufs.values())
+    if full:
+        return ExecResult(None, out, err + "\n[output over 1 MiB per stream: truncated, ssh session dropped]", False)
+    return ExecResult(code, out, err, False)
+
+
 def _ssh(vm: str, argv: list[str], timeout: float) -> ExecResult:
     """Apple Virtualization guests have no guest agent: run over SSH as UTM_MCP_SSH_USER (key
     UTM_MCP_SSH_KEY, else the usual ones; never a password). The host key is not pinned
@@ -210,14 +245,11 @@ def _ssh(vm: str, argv: list[str], timeout: float) -> ExecResult:
     if ip is None:
         raise UtmError("the guest reports no IPv4 address")
     key = os.environ.get("UTM_MCP_SSH_KEY")
-    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+    cmd = ["ssh", "-a", "-x", "-o", "ClearAllForwardings=yes",
+           "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
            "-o", "LogLevel=ERROR", "-o", f"ConnectTimeout={min(int(timeout), 15)}",
            *(["-i", key, "-o", "IdentitiesOnly=yes"] if key else []), f"{user}@{ip}", shlex.join(argv)]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        return ExecResult(None, "", "still running after the timeout (the ssh session was dropped)", True)
-    return ExecResult(r.returncode, r.stdout, r.stderr, False)
+    return _capped(cmd, timeout)
 
 
 def execute(vm: str, argv: list[str], timeout: float = 60) -> ExecResult:
