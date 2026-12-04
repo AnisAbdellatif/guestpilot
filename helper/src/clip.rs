@@ -16,12 +16,12 @@ pub fn get() -> Res<Value> {
         return Ok(json!({ "text": "", "concealed": true }));
     }
     let text = clipboard::text()
-        .map_err(|e| fail(format!("cannot read the clipboard: {e}")))?
+        .map_err(|e| fail(e.to_string()))?
         .unwrap_or_default();
     Ok(json!({ "text": text, "concealed": false }))
 }
 
 pub fn set(r: SetReq) -> Res<Value> {
-    clipboard::set_text(&r.text).map_err(|e| fail(format!("cannot set the clipboard: {e}")))?;
+    clipboard::set_text(&r.text).map_err(|e| fail(e.to_string()))?;
     Ok(json!({ "ok": true }))
 }
