@@ -1,14 +1,15 @@
-"""The in-guest helper (Windows and Linux) and the guest's keyboard layout.
+"""The in-guest helper (Windows, Linux and macOS) and the guest's keyboard layout.
 
 vm_exec runs as SYSTEM in session 0 on Windows: no desktop, no clipboard, no keyboard layout.
 `utm-helper.exe` (Rust, helper/) runs as SYSTEM *inside the logged-in user's session* (a SYSTEM
 service, `--supervise`, keeps a `--session` child there) and serves HTTP on PORT; `call` is the
 client. Being SYSTEM on the input desktop, it also sees elevated windows and the UAC prompt.
-The token is generated at install and kept in C:\\ProgramData\\utm-mcp\\token, readable by
-SYSTEM and Administrators only. Without the helper, the layout comes from the user's registry.
+The token is generated inside the guest on all three OSes (so it never appears on a command line);
+on Windows it is kept in C:\\ProgramData\\utm-mcp\\token, readable by SYSTEM and Administrators
+only. Without the helper, the layout comes from the user's registry.
 On Linux the same helper (static musl binary) runs as root from the systemd unit `utm-mcp-helper`
 (`--supervise` keeps a `--session` child in the graphical session); files live in /var/lib/utm-mcp
-(0700 root) and the token is generated inside the guest, so it never appears on a command line.
+(0700 root).
 """
 
 import hashlib
@@ -46,8 +47,9 @@ if ($s) { $id = $s }
 "klid:$id"
 """
 
-# Runs as SYSTEM: stop any old helper (supervisor first, or it respawns the child), lock the folder
-# down to SYSTEM and Administrators, write the token.
+# Runs as SYSTEM: stop any old helper (supervisor first, or it respawns the child), refuse
+# reparse points, reset foreign ownership, lock the folder down to SYSTEM and Administrators,
+# and generate the token inside the guest (never in argv).
 _PREPARE = r"""
 $ErrorActionPreference = 'Stop'
 $d = '{dir}'
@@ -55,12 +57,25 @@ Stop-ScheduledTask -TaskName '{task}' -ErrorAction SilentlyContinue
 Get-CimInstance Win32_Process -Filter "name='utm-helper.exe'" | Where-Object {{ $_.CommandLine -like '*--supervise*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}
 Stop-Process -Name utm-helper -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 500
+if (Test-Path -LiteralPath $d) {{
+  $i = Get-Item -LiteralPath $d -Force
+  if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw "refusing: $d is a reparse point" }}
+  $o = (Get-Acl -LiteralPath $d).GetOwner([Security.Principal.SecurityIdentifier]).Value
+  if ($o -ne 'S-1-5-18' -and $o -ne 'S-1-5-32-544') {{
+    cmd /c rd /s /q "$d"
+    if ($LASTEXITCODE -ne 0) {{ throw 'rd failed' }}
+  }}
+}}
 New-Item -ItemType Directory -Force $d | Out-Null
 icacls $d /reset /T /C /Q | Out-Null
 icacls $d /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
 if ($LASTEXITCODE -ne 0) {{ throw 'icacls failed' }}
+icacls $d /setowner '*S-1-5-18' /T /C /L /Q | Out-Null
+if ($LASTEXITCODE -ne 0) {{ throw 'icacls failed' }}
 Get-ChildItem $d -File | Where-Object Name -ne 'utm-helper.exe' | Remove-Item -Force
-[IO.File]::WriteAllText("$d\token", '{token}')
+$b = New-Object byte[] 32
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+[IO.File]::WriteAllText("$d\token", (-join ($b | ForEach-Object {{ $_.ToString('x2') }})))
 'ok'
 """
 
@@ -177,7 +192,8 @@ Get-CimInstance Win32_Process -Filter "name='utm-helper.exe'" | Where-Object {{ 
 Stop-Process -Name utm-helper -Force
 Get-NetFirewallRule -DisplayName utm-helper | Remove-NetFirewallRule
 Start-Sleep -Milliseconds 500
-Remove-Item -Recurse -Force '{dir}'
+$i = Get-Item -LiteralPath '{dir}' -Force
+if ($i -and ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{ [IO.Directory]::Delete('{dir}', $false) }} elseif ($i) {{ cmd /c rd /s /q "{dir}" }}
 if (Test-Path '{dir}') {{ 'dir still there' }} else {{ 'ok' }}
 """
 
@@ -312,6 +328,36 @@ def binary(name: str) -> Path:
     return exe
 
 
+def _verify_binary(vm: str, exe: Path, guest_path: str, kind: str) -> None:
+    """Confirm the transferred helper binary's SHA-256 in the guest before starting it."""
+    expected = hashlib.sha256(exe.read_bytes()).hexdigest()
+    got = ""
+    try:
+        if kind == "windows":
+            q = guest_path.replace("'", "''")
+            got = _ps(vm, f"(Get-FileHash -Algorithm SHA256 -LiteralPath '{q}').Hash", 60).lower()
+        elif kind in ("linux", "macos"):
+            cmd = ["sha256sum", guest_path] if kind == "linux" else ["shasum", "-a", "256", guest_path]
+            r = utm.execute(vm, cmd, 60)
+            if r.exit_code == 0 and r.stdout.split():
+                got = r.stdout.split()[0].lower()
+        else:
+            raise ValueError(f"unknown guest kind: {kind!r}")
+    except utm.UtmError:
+        got = ""
+    if got == expected:
+        return
+    try:
+        if kind == "windows":
+            q = guest_path.replace("'", "''")
+            _ps(vm, f"Remove-Item -LiteralPath '{q}' -Force -ErrorAction SilentlyContinue", 30)
+        else:
+            utm.execute(vm, ["rm", "-f", guest_path], 30)
+    except utm.UtmError:
+        pass
+    raise utm.UtmError("helper binary changed in transit (SHA-256 mismatch); not starting it")
+
+
 def uninstall_helper(vm: str) -> str:
     _conn.pop(vm, None)
     if is_mac(vm):
@@ -333,7 +379,9 @@ def _install_linux(vm: str) -> str:
     exe = binary(f"utm-helper-linux-{arch}")
     _conn.pop(vm, None)
     _sh(vm, _LINUX_PREPARE.format(dir=LINUX_DIR, unit=UNIT), "preparing the guest")
-    transfer.transfer(vm, exe, LINUX_DIR + "/utm-helper", upload=False)
+    guest_path = LINUX_DIR + "/utm-helper"
+    transfer.transfer(vm, exe, guest_path, upload=False)
+    _verify_binary(vm, exe, guest_path, "linux")
     _sh(vm, _LINUX_START.format(dir=LINUX_DIR, unit=UNIT), "starting the helper")
     host = transfer.host_ip_facing(transfer.guest_ipv4(vm))
     _sh(vm, _LINUX_FIREWALL.format(dir=LINUX_DIR, host=host, port=PORT), "opening the firewall")
@@ -348,7 +396,9 @@ def _install_macos(vm: str) -> str:
     _conn.pop(vm, None)
     _sh(vm, _MAC_PREPARE.format(dir=MAC_DIR, label=MAC_LABEL), "preparing the guest")
     home = utm.execute(vm, ["sh", "-c", 'printf %s "$HOME"'], 15).stdout.strip()
-    transfer.transfer(vm, exe, home + "/Library/Application Support/utm-mcp/utm-helper", upload=False)
+    guest_path = home + "/Library/Application Support/utm-mcp/utm-helper"
+    transfer.transfer(vm, exe, guest_path, upload=False)
+    _verify_binary(vm, exe, guest_path, "macos")
     _sh(vm, _MAC_SIGN.format(dir=MAC_DIR), "signing the helper")
     _sh(vm, _MAC_START.format(dir=MAC_DIR, label=MAC_LABEL), "starting the helper")
     return _await_helper(vm, "the user")
@@ -363,10 +413,11 @@ def install_helper(vm: str) -> str:
     arch = "arm64" if _ps(vm, "(Get-CimInstance Win32_Processor).Architecture", 15) == "12" else "x64"
     exe = binary(f"utm-helper-{arch}.exe")
     _conn.pop(vm, None)
-    out = _ps(vm, _PREPARE.format(dir=DIR, task=TASK, token=secrets.token_hex(32)), 60)
+    out = _ps(vm, _PREPARE.format(dir=DIR, task=TASK), 60)
     if out != "ok":
         raise utm.UtmError(f"preparing the guest failed: {out[:200]!r}")
     transfer.transfer(vm, exe, EXE, upload=False)
+    _verify_binary(vm, exe, EXE, "windows")
     _ps(vm, _START.format(port=PORT, exe=EXE, task=TASK), 60)
     return _await_helper(vm, "SYSTEM")
 

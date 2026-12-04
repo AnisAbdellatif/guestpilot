@@ -16,6 +16,8 @@ def linux(monkeypatch, tmp_path):
             return utm.ExecResult(0, seen["machine"], "", False)
         if argv[0] == "cat":
             return utm.ExecResult(*seen.get("cat", (0, "tok\n", "", False)))
+        if argv[0] == "sha256sum":
+            return utm.ExecResult(0, f"{hashlib.sha256(b'elf').hexdigest()}  {argv[1]}\n", "", False)
         return utm.ExecResult(0, "ok\n", "", False)
 
     for name in ("utm-helper-linux-arm64", "utm-helper-linux-x64"):
@@ -153,8 +155,16 @@ def test_uninstall_windows_removes_task_rule_and_folder(linux, monkeypatch):
     guest._conn["vm"] = ("1.2.3.4", "t")
     assert guest.uninstall_helper("vm").startswith("uninstalled")
     script = linux["argv"][-1][-1]
-    for part in ("Unregister-ScheduledTask -TaskName 'utm-mcp-helper'", "Remove-NetFirewallRule", "Stop-Process -Name utm-helper", r"Remove-Item -Recurse -Force 'C:\ProgramData\utm-mcp'"):
+    for part in (
+        "Unregister-ScheduledTask -TaskName 'utm-mcp-helper'",
+        "Remove-NetFirewallRule",
+        "Stop-Process -Name utm-helper",
+        "ReparsePoint",
+        r"[IO.Directory]::Delete('C:\ProgramData\utm-mcp', $false)",
+        r'cmd /c rd /s /q "C:\ProgramData\utm-mcp"',
+    ):
         assert part in script
+    assert "Remove-Item -Recurse" not in script
     assert "vm" not in guest._conn
 
 

@@ -1,3 +1,4 @@
+import hashlib
 import subprocess
 
 import pytest
@@ -15,6 +16,8 @@ def mac(monkeypatch, tmp_path):
             return utm.ExecResult(0, seen["machine"], "", False)
         if argv[:2] == ["sh", "-c"] and "printf" in argv[2]:
             return utm.ExecResult(0, "/Users/macos", "", False)
+        if argv[0] == "shasum":
+            return utm.ExecResult(0, f"{hashlib.sha256(b'macho').hexdigest()}  {argv[2]}\n", "", False)
         return utm.ExecResult(0, "ok\n", "", False)
 
     for name in ("utm-helper-macos-arm64", "utm-helper-macos-x64"):
