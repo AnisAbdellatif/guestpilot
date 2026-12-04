@@ -15,6 +15,9 @@ jobs:
     env:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CC_aarch64_unknown_linux_musl: clang
+      CC_x86_64_unknown_linux_musl: clang
+      CFLAGS_x86_64_unknown_linux_musl: -nostdlibinc -DRING_CORE_NOSTDLIBINC=1 -ffreestanding
     defaults:
       run:
         working-directory: helper

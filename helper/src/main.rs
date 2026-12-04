@@ -40,6 +40,8 @@ mod shot;
 mod single;
 #[cfg(any(windows, target_os = "linux"))]
 mod supervise;
+#[cfg(any(windows, unix))]
+mod tls;
 #[cfg(windows)]
 mod uac;
 #[cfg(any(windows, unix))]
