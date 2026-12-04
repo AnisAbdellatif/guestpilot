@@ -38,7 +38,7 @@ fn paste_platform(text: &str) -> Res<bool> {
 
     clipboard::set_text(text)?;
     let seq = unsafe { GetClipboardSequenceNumber() };
-    if unsafe { GetClipboardSequenceNumber() } != seq {
+    if clipboard::text()?.unwrap_or_default() != text {
         return Err(ApiErr::msg(
             409,
             "clipboard changed before the paste; nothing was pasted",

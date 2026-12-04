@@ -19,8 +19,8 @@ use windows::Win32::Security::{
 #[cfg(windows)]
 use windows::Win32::System::Threading::CreateMutexW;
 
-/// Protected DACL allowing Generic All solely to LocalSystem (`SY`); no ACE for anyone else.
-pub const SDDL: &str = "D:P(A;;GA;;;SY)";
+/// Owner LocalSystem (a standard user cannot set it) and a protected DACL allowing Generic All solely to `SY`.
+pub const SDDL: &str = "O:SYD:P(A;;GA;;;SY)";
 
 #[cfg(windows)]
 pub enum Instance {
@@ -111,8 +111,8 @@ mod tests {
 
     #[test]
     fn sddl_denies_everyone_but_local_system() {
-        assert_eq!(SDDL, "D:P(A;;GA;;;SY)");
-        assert!(SDDL.starts_with("D:P("));
+        assert_eq!(SDDL, "O:SYD:P(A;;GA;;;SY)");
+        assert!(SDDL.starts_with("O:SYD:P("));
         for sid in ["WD", "AU", "BA", "IU", "BU", "AN"] {
             assert!(!SDDL.contains(sid), "{sid}");
         }
