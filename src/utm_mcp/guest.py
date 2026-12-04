@@ -340,7 +340,7 @@ def _install_linux(vm: str) -> str:
     _sh(vm, _LINUX_PREPARE.format(dir=LINUX_DIR, unit=UNIT), "preparing the guest")
     vms.transfer(vm, exe, LINUX_DIR + "/utm-helper", upload=False)
     _sh(vm, _LINUX_START.format(dir=LINUX_DIR, unit=UNIT), "starting the helper")
-    host = transfer.host_ip_facing(transfer.guest_ipv4(vm))
+    host = vms.peer_ip(vm, transfer.guest_ipv4(vm))
     _sh(vm, _LINUX_FIREWALL.format(dir=LINUX_DIR, host=host, port=PORT), "opening the firewall")
     return _await_helper(vm, "root")
 

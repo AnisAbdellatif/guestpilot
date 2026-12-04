@@ -296,3 +296,16 @@ def test_forward_reports_ssh_stderr_when_it_exits(fake_ssh):
     fake_ssh.add(6000)
     with pytest.raises(VmError, match="Permission denied"):
         tunnel.forward("h", None, "10.0.0.5", 1)
+
+
+def test_peer_ip_remote_asks_the_host_for_its_route(monkeypatch):
+    seen = []
+
+    def fake(target, port, argv, timeout=20):
+        seen.append((target, port, argv))
+        return "192.168.122.50 dev virbr0 src 192.168.122.1 uid 1000\n    cache\n"
+
+    monkeypatch.setattr(libvirt.tunnel, "ssh_run", fake)
+    b = libvirt.LibvirtBackend("qemu+ssh://me@ts-homeserver:2222/system")
+    assert b.peer_ip(None, "192.168.122.50") == "192.168.122.1"
+    assert seen == [("me@ts-homeserver", 2222, ["ip", "-4", "route", "get", "192.168.122.50"])]

@@ -70,3 +70,14 @@ def forward(ssh_target: str, ssh_port: int | None, ip: str, port: int) -> int:
 def _close_all() -> None:
     for proc, _ in _forwards.values():
         _stop(proc)
+
+
+def ssh_run(ssh_target: str, ssh_port: int | None, argv: list[str], timeout: float = 20) -> str:
+    cmd = ["ssh", "-o", "BatchMode=yes", *(["-p", str(ssh_port)] if ssh_port else []), ssh_target, "--", *argv]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired as e:
+        raise VmError(f"ssh {ssh_target} timed out") from e
+    if r.returncode != 0:
+        raise VmError(f"ssh {ssh_target} {' '.join(argv)} failed: {r.stderr.strip() or f'exit {r.returncode}'}")
+    return r.stdout

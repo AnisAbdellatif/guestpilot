@@ -46,6 +46,7 @@ class Backend(Protocol):
     def screenshot_ppm(self, vm: Vm) -> bytes: ...
     def transfer(self, vm: Vm, local: Path, guest_path: str, upload: bool) -> int: ...
     def endpoint(self, vm: Vm, ip: str, port: int) -> tuple[str, int]: ...
+    def peer_ip(self, vm: Vm, ip: str) -> str: ...
 
 
 _BACKENDS: list[Backend] | None = None
@@ -156,3 +157,9 @@ def transfer(vm: str, local: Path, guest_path: str, upload: bool) -> int:
 def endpoint(vm: str, ip: str, port: int) -> tuple[str, int]:
     v = find(vm)
     return backend_of(v).endpoint(v, ip, port)
+
+
+def peer_ip(vm: str, ip: str) -> str:
+    """The address the guest at `ip` sees helper connections come from: the firewall admits only it."""
+    v = find(vm)
+    return backend_of(v).peer_ip(v, ip)

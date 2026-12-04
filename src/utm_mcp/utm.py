@@ -274,3 +274,8 @@ class UtmBackend:
 
     def endpoint(self, vm: Vm, ip: str, port: int) -> tuple[str, int]:
         return ip, port
+
+    def peer_ip(self, vm: Vm, ip: str) -> str:
+        from . import transfer
+
+        return transfer.host_ip_facing(ip)

@@ -6,6 +6,7 @@ addressed by UUID: names may hold spaces or clash across hosts.
 
 import base64
 import json
+import re
 import subprocess
 import tempfile
 import time
@@ -168,3 +169,15 @@ class LibvirtBackend:
         if not self._ssh:
             raise VmError(f"reaching a guest behind {self.uri} needs a qemu+ssh:// URI")
         return "127.0.0.1", tunnel.forward(self._target, self._ssh_port, ip, port)
+
+    def peer_ip(self, vm: Vm, ip: str) -> str:
+        if not self._remote:
+            from . import transfer
+
+            return transfer.host_ip_facing(ip)
+        # forwarded connections leave the libvirt host by its route to the guest (the NAT gateway, or its bridge address)
+        out = tunnel.ssh_run(self._target, self._ssh_port, ["ip", "-4", "route", "get", ip])
+        m = re.search(r"\bsrc (\S+)", out)
+        if not m:
+            raise VmError(f"cannot tell which address {self.label} uses to reach {ip}: {out.strip()[:200]!r}")
+        return m.group(1)

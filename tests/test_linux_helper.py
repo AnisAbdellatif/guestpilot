@@ -24,7 +24,7 @@ def linux(monkeypatch, tmp_path):
     monkeypatch.setattr(guest, "is_windows", lambda vm: False)
     monkeypatch.setattr(guest, "BIN", tmp_path)
     monkeypatch.setattr(transfer, "guest_ipv4", lambda vm: "10.0.0.5")
-    monkeypatch.setattr(transfer, "host_ip_facing", lambda ip: "10.0.0.1")
+    monkeypatch.setattr(vms, "peer_ip", lambda vm, ip: "10.0.0.1")
     monkeypatch.setattr(vms, "transfer", lambda vm, local, path, upload: seen["pushed"].append((local.name, path, upload)))
     monkeypatch.setattr(guest, "call", lambda vm, method, path, body=None, query=None, timeout=60: {"version": "0.4.0", "user": "xubuntu", "session": "active"})
     return seen

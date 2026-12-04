@@ -129,7 +129,8 @@ UTM_MCP_LIBVIRT=qemu+ssh://ts-homeserver/system
   a URI without a host is `local`).
 - `vm_push` / `vm_pull` move bytes through the agent: megabytes per second, so use scp for big files.
 - The guest helper is reached through an SSH forward (`ssh -L`) from this Mac to the guest's address as the
-  libvirt host sees it; forwards live for the life of the server. `vm_helper_install` is not adapted to libvirt guests.
+  libvirt host sees it; forwards live for the life of the server. `vm_helper_install` opens the Linux firewall
+  to the libvirt host's own address toward the guest (`ip route get` over ssh), since forwarded connections come from there.
 
 ## Gotchas
 
