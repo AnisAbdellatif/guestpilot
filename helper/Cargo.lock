@@ -286,11 +286,15 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "desktop-kit"
-version = "0.5.0"
+version = "0.6.0-beta.1"
+source = "git+https://github.com/AnisAbdellatif/desktop-kit?tag=v0.6.0-beta.1#c4b9753047ad44a37901f2d18f2ddd2261abaaa2"
 dependencies = [
+ "arboard",
  "core-foundation",
  "core-graphics",
  "libc",
+ "objc2-app-kit",
+ "objc2-foundation",
  "png",
  "serde",
  "windows",
@@ -1053,7 +1057,6 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 name = "utm-helper"
 version = "0.5.0"
 dependencies = [
- "arboard",
  "desktop-kit",
  "serde",
  "serde_json",

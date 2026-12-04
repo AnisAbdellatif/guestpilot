@@ -376,7 +376,8 @@ def set_clipboard(vm: str, text: str) -> None:
 
 
 def get_clipboard(vm: str) -> str:
-    return call(vm, "GET", "/clipboard")["text"]
+    r = call(vm, "GET", "/clipboard")
+    return "clipboard holds password-manager content; not read" if r.get("concealed") else r["text"]
 
 
 def screenshot(vm: str, hwnd: int | None = None, max_width: int | None = None) -> tuple[bytes, dict[str, str]]:

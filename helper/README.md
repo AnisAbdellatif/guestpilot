@@ -46,7 +46,9 @@ compare, else 401). Errors are `{"error": "..."}`; bodies over 16 MB get 413, ba
 | `POST /job/stop` | `id, tree=true` | `{ok, id, running, exit_code}`; a stopped job's `exit_code` is -1 |
 | `GET /jobs` | – | newest first `[{id, pid, running, exit_code?, size, argv0}]` |
 | `POST /close` | exactly one of `hwnd`, `pid`, `process`; `discard=true, timeout_ms=5000, kill=true` | `{closed:[hwnd], dialogs:[{hwnd, title, clicked}], killed:[pid], left:[hwnd]}` |
-| `GET /clipboard`, `PUT /clipboard` | `{text}` | `{text}` / `{ok}` |
+| `GET /clipboard`, `PUT /clipboard` | `{text}` | `{text, concealed}` / `{ok}` |
+
+When the clipboard holds password-manager content (`concealed: true`), `GET /clipboard` returns an empty `text` and `vm_clipboard` reports that it was not read.
 
 ### Status codes
 
