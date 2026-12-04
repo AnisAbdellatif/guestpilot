@@ -6,7 +6,6 @@ address facing the VM moves hundreds of MB/s. It serves (or accepts) exactly one
 
 import contextlib
 import http.server
-import ipaddress
 import os
 import secrets
 import shutil
@@ -27,9 +26,12 @@ def host_ip_facing(guest_ip: str) -> str:
         return s.getsockname()[0]
 
 
+_usable_ipv4 = utm._usable_ipv4
+
+
 def guest_ipv4(vm: str) -> str:
     """The guest's first IPv4 address (asks the guest agent)."""
-    ip = next((ip for ip in utm.ips(vm) if ipaddress.ip_address(ip).version == 4), None)
+    ip = next((ip for ip in utm.ips(vm) if _usable_ipv4(ip)), None)
     if ip is None:
         raise utm.UtmError("the guest reports no IPv4 address")
     return ip

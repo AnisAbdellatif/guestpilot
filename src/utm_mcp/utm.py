@@ -6,6 +6,7 @@ Arguments travel as argv, never interpolated into the script, so no quoting issu
 """
 
 import contextlib
+import ipaddress
 import os
 import selectors
 import shlex
@@ -278,6 +279,17 @@ def _capped(cmd: list[str], timeout: float, input: bytes | None = None) -> ExecR
     return ExecResult(code, out, err, False)
 
 
+def _usable_ipv4(ip: str) -> bool:
+    """True when `ip` is a valid, routable IPv4 address (not loopback, link-local, multicast, or unspecified)."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return addr.version == 4 and not (
+        addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified
+    )
+
+
 def _ssh(vm_id: str, argv: list[str], timeout: float, input: str | None = None) -> ExecResult:
     """Apple Virtualization guests have no guest agent: run over SSH as UTM_MCP_SSH_USER (key
     UTM_MCP_SSH_KEY, else the usual ones; never a password). Host keys are pinned per VM in
@@ -285,7 +297,7 @@ def _ssh(vm_id: str, argv: list[str], timeout: float, input: str | None = None) 
     user = os.environ.get("UTM_MCP_SSH_USER")
     if not user:
         raise UtmError("Apple-backend VMs have no guest agent: enable Remote Login in the guest, authorize a key and set UTM_MCP_SSH_USER (and UTM_MCP_SSH_KEY)")
-    ip = next((i for i in ips(vm_id) if "." in i), None)
+    ip = next((i for i in ips(vm_id) if _usable_ipv4(i)), None)
     if ip is None:
         raise UtmError("the guest reports no IPv4 address")
     known_hosts = state_dir() / "known_hosts"
@@ -296,7 +308,7 @@ def _ssh(vm_id: str, argv: list[str], timeout: float, input: str | None = None) 
            "-o", f"UserKnownHostsFile={known_hosts}",
            "-o", "StrictHostKeyChecking=accept-new",
            "-o", "LogLevel=ERROR", "-o", f"ConnectTimeout={min(int(timeout), 15)}",
-           *(["-i", key, "-o", "IdentitiesOnly=yes"] if key else []), f"{user}@{ip}", shlex.join(argv)]
+           *(["-i", key, "-o", "IdentitiesOnly=yes"] if key else []), "--", f"{user}@{ip}", shlex.join(argv)]
     r = _capped(cmd, timeout) if input is None else _capped(cmd, timeout, input.encode())
     if r.exit_code == 255 and (
         "Host key verification failed" in r.stderr or "REMOTE HOST IDENTIFICATION HAS CHANGED" in r.stderr

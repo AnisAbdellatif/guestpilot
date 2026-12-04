@@ -225,3 +225,46 @@ def test_vm_tail_apple_backend_caps_output_in_guest(monkeypatch, tmp_path):
 
     with pytest.raises(utm.UtmError, match="tail failed"):
         asyncio.run(ops.vm_tail("vm", str(tmp_path / "missing.log"), 10))
+
+
+def test_guest_ipv4_rejects_unusable_and_malformed_addresses(monkeypatch):
+    bad_ips = ["127.0.0.1", "169.254.1.1", "224.0.0.1", "0.0.0.0", "-oProxyCommand=x.y", "fe80::1", "not-an-ip"]
+    for bad in bad_ips:
+        monkeypatch.setattr(utm, "ips", lambda vm, ip=bad: [ip])
+        with pytest.raises(utm.UtmError, match="no IPv4"):
+            transfer.guest_ipv4("vm")
+
+    monkeypatch.setattr(utm, "ips", lambda vm: [*bad_ips, "192.168.64.5"])
+    assert transfer.guest_ipv4("vm") == "192.168.64.5"
+
+
+def test_ssh_rejects_unusable_ips_and_puts_double_dash_before_destination(monkeypatch, tmp_path):
+    monkeypatch.setattr(utm, "STATE_DIR", tmp_path)
+    monkeypatch.setenv("UTM_MCP_SSH_USER", "alice")
+    monkeypatch.delenv("UTM_MCP_SSH_KEY", raising=False)
+    monkeypatch.setattr(utm, "_capped", lambda *a, **k: pytest.fail("ssh invoked on invalid IP"))
+
+    bad_ips = ["127.0.0.1", "169.254.1.1", "224.0.0.1", "0.0.0.0", "-oProxyCommand=x.y", "fe80::1"]
+    for bad in bad_ips:
+        monkeypatch.setattr(utm, "ips", lambda vm, ip=bad: [ip])
+        with pytest.raises(utm.UtmError, match="no IPv4"):
+            utm._ssh("vm", ["echo", "hi"], 10)
+
+    seen = {}
+
+    def capped(cmd, timeout, input=None):
+        seen["cmd"] = cmd
+        return utm.ExecResult(0, "ok\n", "", False)
+
+    monkeypatch.setattr(utm, "_capped", capped)
+    monkeypatch.setattr(utm, "ips", lambda vm: [*bad_ips, "10.0.0.9"])
+    utm._ssh("vm", ["echo", "hi"], 10)
+    idx = seen["cmd"].index("--")
+    assert seen["cmd"][idx + 1 :] == ["alice@10.0.0.9", "echo hi"]
+
+    monkeypatch.setenv("UTM_MCP_SSH_USER", "-oProxyCommand=evil")
+    monkeypatch.setenv("UTM_MCP_SSH_KEY", "/tmp/k")
+    utm._ssh("vm", ["true"], 10)
+    idx = seen["cmd"].index("--")
+    assert seen["cmd"][idx - 4 : idx] == ["-i", "/tmp/k", "-o", "IdentitiesOnly=yes"]
+    assert seen["cmd"][idx + 1 :] == ["-oProxyCommand=evil@10.0.0.9", "true"]
