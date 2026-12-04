@@ -17,7 +17,7 @@ mcp = MCPServer(
         "session on Windows; root with the user's desktop env on Linux). "
         "Then prefer, over keystrokes and pixel clicks: vm_run_user (start GUI apps; as_=\"admin\" "
         "starts them elevated with no prompt), vm_windows / vm_window, vm_ui_tree and vm_ui_act "
-        "(Windows only: read and drive controls by name through UI Automation, elevated windows included), "
+        "(read and drive controls by name: UI Automation on Windows, elevated windows included; AT-SPI on Linux), "
         "vm_wait (instead of sleeping; for_=\"uac\" waits for a UAC prompt, Windows only), vm_uac (Windows only: inspect / allow "
         "/ deny a UAC prompt; to test the real flow start the program with Start-Process -Verb RunAs "
         "as the user, then vm_uac), vm_clipboard / vm_paste, and vm_screenshot (hwnd= for one window, "

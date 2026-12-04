@@ -2,8 +2,8 @@
 
 In-guest helper for Windows guests of [utm-mcp](../README.md). Rust, `utm-helper.exe`, one binary per
 architecture (arm64, x64). The OS work (capture, UI Automation, tokens, UAC, desktops) lives in the
-public crate [desktop-kit](https://github.com/AnisAbdellatif/desktop-kit) (git tag `v0.2.0`, features
-`uac`); this crate is only the HTTP shell around it: auth, routing, JSON, status codes.
+public crate [desktop-kit](https://github.com/AnisAbdellatif/desktop-kit) (git tag `v0.6.0-beta.1`, features
+`uac`); this crate is only the HTTPS shell around it: auth, routing, JSON, status codes.
 
 ## Process model
 
@@ -12,9 +12,10 @@ One exe, two modes picked by the first argument (no argument: usage, exit 2):
 - `--supervise`: started at boot by the SYSTEM scheduled task `utm-mcp-helper`. Runs in session 0,
   has no listener. Every 2 s it reads the active console session; with no live child, or a changed
   session, it starts a `--session` child (own token, session id swapped, desktop `winsta0\default`)
-  and respawns it when it dies (5 s back-off after quick deaths). Mutex `Global\utm-helper-supervisor`.
-- `--session`: SYSTEM *inside the user's session*, the HTTP server on `0.0.0.0:47123`. Mutex
-  `Global\utm-helper`; retries the bind for 10 s while an old child still holds the port.
+  and respawns it when it dies (5 s back-off after quick deaths). Mutex `Global\utm-helper-supervisor`
+  (owner and only ACE SYSTEM; a mutex pre-created by anyone else is ignored).
+- `--session`: SYSTEM *inside the user's session*, the HTTPS server on `0.0.0.0:47123` (hyper + rustls). Mutex
+  `Global\utm-helper` (same ACL); retries the bind for 10 s while an old child still holds the port.
 
 Why SYSTEM in the user's session: the guest agent sits in session 0 and sees no desktop; a normal
 user process can't touch elevated windows (UIPI) or the UAC prompt. SYSTEM in the session can, by
@@ -25,8 +26,10 @@ Coordinates are physical pixels (per-monitor DPI aware), the same space as QEMU'
 
 ## HTTP API
 
-JSON in and out, except `/screenshot`. Every request needs `Authorization: Bearer <token>` (constant-time
-compare, else 401). Errors are `{"error": "..."}`; bodies over 16 MB get 413, bad JSON 400.
+JSON in and out, except `/screenshot`, over TLS 1.2/1.3 (HTTP/1.1). Every request needs
+`Authorization: Bearer <token>` (constant-time compare, else 401). Errors are `{"error": "..."}`; bodies
+over 16 MB get 413, bad JSON 400. Headers are capped at 16 KB and must arrive within 10 s, the TLS
+handshake within 10 s, the body within 30 s; at most 128 connections and 64 requests in flight (else 503).
 
 | Method, path | Body / query | Returns |
 |---|---|---|
@@ -37,6 +40,7 @@ compare, else 401). Errors are `{"error": "..."}`; bodies over 16 MB get 413, ba
 | `POST /ui/tree` | `hwnd?, max_depth=8, max_nodes=400` | UIA tree: `role, name, id, class, x, y, width, height, enabled, focused, offscreen, value, children`; empty fields omitted, `truncated` at the root |
 | `POST /ui/act` | `action=invoke\|focus\|set_value\|toggle\|select\|expand\|collapse, name?, role?, id?, nth=0, value?, hwnd?` | `{ok, element}` |
 | `GET /screenshot` | `?hwnd=&max_width=` | `image/png` (GDI); headers `X-Origin-X`, `X-Origin-Y`, `X-Scale` (output px per screen px) |
+| `POST /paste` | `text` | sets the clipboard, checks it still holds `text` (else 409, nothing pasted), presses Ctrl+V (macOS Cmd+V); `{ok, clipboard_changed}` (Windows: the clipboard changed right after). Linux: X11 only (422 on Wayland). |
 | `POST /wait` | `for=window\|window_gone\|foreground\|process_exit\|screen_change\|uac, title?, process?, pid?, timeout_ms=30000, settle_ms=500` | `{ok, waited_ms, window?}`; `ok:false` on timeout (HTTP 200). Polls every 200 ms. |
 | `POST /uac` | `action=inspect\|allow\|deny, timeout_ms=10000` | inspect: `program, publisher, file, prompt_kind, buttons, texts, screenshot` (base64 PNG, 800 px wide); allow/deny: `{ok, desktop}` |
 | `GET /ps` | `?name=&user=&sample_ms=0` | `[{pid, ppid, name, cmdline, session, user, cpu_s, cpu_percent?, memory_mb, started}]`, biggest memory first, unreadable fields omitted; `name` / `user` are case-insensitive substrings; `sample_ms` (0–5000) lists twice that far apart and adds `cpu_percent` (share of all CPUs) |
@@ -127,10 +131,13 @@ Same binary layout and API, one static musl binary per arch (`utm-helper-linux-{
 - `--supervise`: root, systemd unit `utm-mcp-helper` (`Restart=always`), no listener, no mutex. Every 2 s it
   reads `session::graphical()` (active local x11/wayland login); a changed session id restarts the
   `--session` child, which runs as root with an `env_clear()`ed environment holding only the session's
-  `DISPLAY XAUTHORITY XDG_SESSION_TYPE WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS` plus `PATH`.
+  `DISPLAY XAUTHORITY XDG_SESSION_TYPE WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS` plus `PATH`,
+  each validated first (`sessenv.rs`): `DISPLAY` local `:N[.M]` only, the bus exactly `/run/user/<uid>/bus`,
+  `XDG_RUNTIME_DIR` the real `/run/user/<uid>` owned by the user, and the Xauthority file (no symlink, owned
+  by the user, ≤ 64 KB) copied to `/run/utm-mcp/xauth-<uid>` (0600 root). `as=admin` gets the same checks.
   With no graphical login a child still runs. Same quick-death back-off as Windows.
-- Files under `/var/lib/utm-mcp` (0700 root): `utm-helper`, `token`, `jobs/`.
-- `/ui/tree`, `/ui/act`, `/uac` answer 422 `<path> needs Windows`.
+- Files under `/var/lib/utm-mcp` (0700 root): `utm-helper`, `token`, `cert.pem`, `key.pem`, `jobs/`.
+- `/ui/tree` and `/ui/act` use AT-SPI; `/uac` answers 422 `/uac needs Windows`.
 - `/info` adds `os` (`windows`/`linux`); on Linux `session` is `active`/`locked`/`none`, `desktop` is `x11`/`wayland`/null, no `hkl`.
 - `/close` sends the close request and never answers save prompts (`discard` has no effect).
 - Windows list and screenshots work on X11 only.
@@ -140,6 +147,12 @@ Same binary layout and API, one static musl binary per arch (`utm-helper-linux-{
 - Token: 32 random bytes as hex, written at install to `C:\ProgramData\utm-mcp\token`. The helper
   exits if it's missing.
 - The folder is readable and writable only by SYSTEM and Administrators (inheritance off).
+- TLS: on first start the helper generates a self-signed ECDSA P-256 certificate (`cert.pem`, SAN
+  `utm-helper`) and key (`key.pem`) next to the token. The host reads `cert.pem` over the guest agent and
+  pins its SHA-256 per VM, so it never sends the token to anything else; deleting both files (as the
+  host's rotation does) makes a new pair.
+- Peers: connections from loopback or from any of the guest's own addresses are dropped before TLS, so
+  only the host (over the VM network) reaches the API.
 - Firewall rule `utm-helper` allows TCP 47123 from `LocalSubnet` only.
 - Request bodies are never logged.
 - Whoever holds the token can run programs as SYSTEM or as the user's elevated token with no
