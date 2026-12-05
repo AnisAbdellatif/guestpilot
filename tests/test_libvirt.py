@@ -155,6 +155,111 @@ def test_pull_reads_until_eof(tmp_path):
     assert len(b.calls[1][1].splitlines()) == libvirt.BATCH and sent(b.calls[2])["execute"] == "guest-file-close"
 
 
+@pytest.mark.parametrize("status,command", [("paused", "resume"), ("stopped", "start"), ("started", "start")])
+def test_start_uses_uuid_and_resumes_paused_domains(status, command):
+    b = backend([""])
+    b.start(Vm("uuid-1", "not the uuid", status, "libvirt", "ts-homeserver"))
+    assert b.calls == [((command, "uuid-1"), None)]
+
+
+@pytest.mark.parametrize("out,err,streams", [(True, False, "stdout"), (False, True, "stderr"), (True, True, "stdout and stderr")])
+def test_execute_reports_truncation_without_retry(out, err, streams):
+    b = backend([agent({"pid": 7}), agent({"exited": True, "exitcode": 0, "out-truncated": out, "err-truncated": err})])
+    with pytest.raises(VmError, match=f"already ran, but {streams} was truncated; do not retry"):
+        b.execute(VM, ["command"], 30)
+    assert len(b.calls) == 2
+
+
+@pytest.mark.parametrize("flags", [{}, {"out-truncated": False, "err-truncated": False}])
+def test_execute_untruncated_signal_result_unchanged(flags):
+    b = backend([agent({"pid": 7}), agent({"exited": True, "signal": 9, "out-data": b64(b"ok"), **flags})])
+    assert b.execute(VM, ["command"], 30) == vms.ExecResult(-9, "ok", "", False)
+
+
+def pull_batch(data=b"new", eof=True):
+    return agent({"count": len(data), "buf-b64": b64(data), "eof": eof}) * libvirt.BATCH
+
+
+@pytest.mark.parametrize("data", [b"", b"new"])
+def test_pull_atomically_replaces_existing_file(tmp_path, data):
+    out = tmp_path / "out"
+    out.write_bytes(b"original")
+
+    def close(*args, input=None):
+        temp, = (p for p in tmp_path.iterdir() if p != out)
+        assert temp.stat().st_mode & 0o777 == 0o600
+        assert out.read_bytes() == b"original"
+        return agent({})
+
+    batch = agent({"count": len(data), "buf-b64": b64(data), "eof": True})
+    batch += agent({"count": 0, "buf-b64": "", "eof": True}) * (libvirt.BATCH - 1)
+    b = backend([agent(4), batch, close])
+    assert b.transfer(VM, out, "/g", upload=True) == len(data)
+    assert out.read_bytes() == data
+    assert list(tmp_path.iterdir()) == [out]
+
+
+@pytest.mark.parametrize("failure", ["batch", "guest-close", "count", "decode", "rename", "temp", "local-close", "flush"])
+def test_failed_pull_preserves_destination_and_cleans_temp(tmp_path, monkeypatch, failure):
+    out = tmp_path / "out"
+    out.write_bytes(b"original")
+    replies = [agent(4), pull_batch(b"partial", eof=False)]
+    if failure == "batch":
+        replies += [VmError("middle batch failed"), agent({})]
+    elif failure == "count":
+        replies += [agent({"count": 99, "buf-b64": b64(b"bad"), "eof": True}) * libvirt.BATCH, agent({})]
+    elif failure == "decode":
+        replies += [agent({"count": 0, "buf-b64": "!", "eof": True}) * libvirt.BATCH, agent({})]
+    else:
+        replies += [pull_batch(), VmError("close failed") if failure == "guest-close" else agent({})]
+    if failure == "rename":
+        monkeypatch.setattr(libvirt.Path, "replace", lambda *a: (_ for _ in ()).throw(OSError("rename failed")))
+    if failure == "temp":
+        replies = [agent(4), agent({})]
+        monkeypatch.setattr(libvirt.tempfile, "NamedTemporaryFile", lambda **k: (_ for _ in ()).throw(OSError("temp failed")))
+    if failure in ("local-close", "flush"):
+        factory = libvirt.tempfile.NamedTemporaryFile
+
+        class FailingFile:
+            def __init__(self, **kwargs):
+                self.file = factory(**kwargs)
+                self.name = self.file.name
+
+            def __enter__(self):
+                return self
+
+            def write(self, data):
+                return self.file.write(data)
+
+            def __exit__(self, *args):
+                try:
+                    if failure == "flush":
+                        raise OSError("flush failed")
+                finally:
+                    self.file.close()
+                raise OSError("local close failed")
+
+        monkeypatch.setattr(libvirt.tempfile, "NamedTemporaryFile", FailingFile)
+    b = backend(replies)
+    with pytest.raises((VmError, OSError, ValueError)):
+        b.transfer(VM, out, "/g", upload=True)
+    assert out.read_bytes() == b"original"
+    assert list(tmp_path.iterdir()) == [out]
+    assert sent(b.calls[-1]) == {"execute": "guest-file-close", "arguments": {"handle": 4}}
+
+
+def test_pull_checks_replies_after_eof_in_the_batch(tmp_path):
+    out = tmp_path / "out"
+    out.write_bytes(b"original")
+    good = agent({"count": 0, "buf-b64": "", "eof": True})
+    bad = agent({"count": 1, "buf-b64": "", "eof": True})
+    b = backend([agent(4), good + bad + good * (libvirt.BATCH - 2), agent({})])
+    with pytest.raises(VmError, match="returned 0 of 1"):
+        b.transfer(VM, out, "/g", upload=True)
+    assert out.read_bytes() == b"original"
+    assert list(tmp_path.iterdir()) == [out]
+
+
 def test_endpoint_local_is_direct_and_ssh_goes_through_the_tunnel(monkeypatch):
     assert LibvirtBackend("qemu:///system").endpoint(VM, "10.0.0.5", 47123) == ("10.0.0.5", 47123)
     assert LibvirtBackend("qemu:///system").label == "local"
@@ -315,6 +420,44 @@ def test_batch_ignores_the_prompt_virsh_echoes_for_stdin_commands():
     # real virsh echoes "virsh # <command>" before each reply even without a tty (seen on ts-homeserver)
     echoed = lambda *a, input=None: "".join(f"virsh # \r<{l}\n" + agent({"n": i}) for i, l in enumerate(input.splitlines())) + "virsh # \n"
     assert backend([echoed])._batch(["qemu-agent-command u '{}'"] * 3) == [{"n": 0}, {"n": 1}, {"n": 2}]
+
+
+@pytest.mark.parametrize("uris,platform,label,connections", [
+    ("qemu:///system,qemu:///session", "linux", "local", ["qemu:///system", "qemu:///session"]),
+    ("qemu+ssh://alice:password@box/system?key=secret,qemu+ssh://bob:other@box/session?token=hidden", "linux", "box",
+     ["qemu+ssh://box/system", "qemu+ssh://box/session"]),
+    ("qemu+ssh://utm/system?token=secret", "darwin", "utm", ["UTM", "qemu+ssh://utm/system"]),
+])
+def test_backends_rejects_duplicate_labels_without_actions_or_secrets(monkeypatch, uris, platform, label, connections):
+    monkeypatch.undo()
+    monkeypatch.setattr(vms, "_BACKENDS", None)
+    monkeypatch.setattr(vms.sys, "platform", platform)
+    monkeypatch.setattr(vms.Path, "exists", lambda p: True)
+    monkeypatch.setenv("GUESTPILOT_LIBVIRT", uris)
+    monkeypatch.setattr(LibvirtBackend, "_virsh", lambda *a, **k: pytest.fail("must reject before VM actions"))
+    with pytest.raises(VmError, match=f"duplicate backend label '{label}'") as exc:
+        vms.start("web")
+    assert all(c in str(exc.value) for c in connections)
+    assert all(s not in str(exc.value) for s in ("alice", "password", "bob", "other", "secret", "hidden", "token", "key="))
+    assert vms._BACKENDS is None
+
+
+def test_unique_backend_labels_preserve_qualified_names(monkeypatch):
+    monkeypatch.undo()
+    monkeypatch.setattr(vms, "_BACKENDS", None)
+    monkeypatch.setattr(vms.sys, "platform", "darwin")
+    monkeypatch.setattr(vms.Path, "exists", lambda p: True)
+    monkeypatch.setenv("GUESTPILOT_LIBVIRT", "qemu:///system,qemu+ssh://me@box:2222/system")
+    from guestpilot import utm
+
+    monkeypatch.setattr(utm.UtmBackend, "list_vms", lambda b: [Vm("utm-id", "web", "started", "utm", b.label)])
+    monkeypatch.setattr(LibvirtBackend, "list_vms", lambda b: [Vm(b.label + "-id", "web", "started", "libvirt", b.label)])
+    pool = vms.backends()
+    assert [b.label for b in pool] == ["utm", "local", "box"]
+    assert [b.uri for b in pool[1:]] == ["qemu:///system", "qemu+ssh://me@box:2222/system"]
+    assert vms.backends() is pool
+    for label in ("utm", "local", "box"):
+        assert vms.find(f"web@{label}").id == label + "-id"
 
 
 def test_backends_reads_libvirt_uris_from_the_environment(monkeypatch):
