@@ -136,6 +136,21 @@ helper install, X11 windows, screenshots, `/paste`, jobs, AT-SPI (`vm_ui_tree`/`
 the same way, helper install included. `scripts/deskbox-vm.sh create` (run on the libvirt host) builds that guest: the deskbox image's toolchain plus
 a desktop and the guest agent, snapshotted as `provisioned`. Guests need the full Debian kernel, not the cloud one: it has no DRM, so there is no X.
 
+Provisioning reserves a new private `~/vm/$DESKBOX_VM_NAME` directory (default `deskbox-vm`),
+with a fresh SSH key inside it; `~/.ssh/` is never read or removed. Names must start with an
+ASCII letter/digit and contain only letters, digits, `_` or `-`. Existing domains, either volume,
+or an existing work directory block creation; failed libvirt checks also block it. `destroy`
+requires the ownership markers and matching domain UUID / volume key and file identity, and
+keeps the directory and key until all teardown steps succeed. Failed checks leave resources
+untouched for manual inspection; a partially created resource without a verified identity
+must be removed manually before retrying. Do not replace resources under a recorded name.
+
+**Old setups are not auto-adopted.** Inspect the old domain (`virsh domuuid` / `dumpxml`), its
+disks (`virsh vol-key` / `vol-path --pool default`) and `~/vm/<name>` yourself, back up anything
+needed, and remove only the resources you independently verified. Move the old directory
+aside before a fresh `create`; never manufacture ownership markers. Old `~/.ssh/<name>` keys
+remain yours to retain or remove manually. The new script deliberately refuses legacy `destroy`.
+
 Set `GUESTPILOT_LIBVIRT` to one or more comma-separated libvirt URIs; their VMs then appear in `vm_list`
 next to UTM's (UTM is only used on a Mac with UTM installed). `virsh` (and `ssh` for remote hosts) must be on `PATH`.
 
@@ -219,13 +234,23 @@ claude mcp add --scope user guestpilot -- uv --directory ~/dev/guestpilot run gu
 
 Then, once per VM: stop it, call `vm_enable_qmp`, and start it again.
 
-For Windows and Linux guests, build the helper once (needs Rust and
-[cargo-xwin](https://github.com/rust-cross/cargo-xwin); it depends on
-[desktop-kit](https://github.com/AnisAbdellatif/desktop-kit)): `scripts/build_agent.sh`, then
-call `vm_helper_install`. Without a local build, `vm_helper_install` downloads the binary for this
-package version from the GitHub release (`v<version>`, verified against `SHA256SUMS`) into
-`src/guestpilot/bin/`. Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the four
-binaries and publishes them with `SHA256SUMS`.
+Build all six helpers locally on a capable Mac with `scripts/build_agent.sh` (Rust, Xcode
+command line tools, brew `llvm`/`lld` and [cargo-xwin](https://github.com/rust-cross/cargo-xwin);
+fetches [desktop-kit](https://github.com/AnisAbdellatif/desktop-kit)), then call `vm_helper_install`.
+The script installs the explicit rustup targets. Use `scripts/build_agent.sh linux-windows`
+on Linux or macOS for just Windows/MSVC and Linux/musl (requires clang, llvm-ar, rust-lld and
+cargo-xwin), or `scripts/build_agent.sh macos` on a Mac for both Darwin targets. Optional
+Developer ID signing/notarization happens on the Mac before artifacts leave the build.
+Without a local build, `vm_helper_install` downloads the binary for this package version from
+the GitHub release (`v<version>`, verified against `SHA256SUMS`) into `src/guestpilot/bin/`.
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`: Ubuntu builds Windows/Linux and macOS
+builds both Darwin targets. Only after both jobs succeed does the publish job require exactly
+six nonempty binaries and compute `SHA256SUMS` over the final signed bytes; it uploads those
+six named binaries plus the manifest, never a directory glob. Only that job has write access.
+Run the workflow manually (`workflow_dispatch`) for the same builds/validation without
+publishing; the validated artifact is retained for inspection. Hosted builds remain unverified
+until such a non-publishing run succeeds.
 
 ## Security
 
@@ -261,7 +286,7 @@ How the host trusts what it talks to:
 ```sh
 uv run pytest               # VM tests skip unless UTM_TEST_VM (Windows) / UTM_TEST_LINUX_VM (+ UTM_TEST_APP) is set
 (cd helper && cargo test)   # pure parts run on the Mac
-scripts/build_agent.sh     # cross-builds src/guestpilot/bin/guestpilot-agent-{arm64,x64}.exe and guestpilot-agent-linux-{arm64,x64}
+scripts/build_agent.sh     # on a capable Mac: builds all six Windows/Linux/macOS binaries in src/guestpilot/bin/
 ```
 
 
