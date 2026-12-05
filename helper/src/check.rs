@@ -83,11 +83,12 @@ pub fn sample_ms(v: Option<&str>) -> Res<u64> {
     Ok(n)
 }
 
-/// `/ps/kill` refuses pid 0 and 4, this process and its supervisor (`chain[1]`); a tree kill
-/// also refuses any ancestor of ours, since the walk would take us down with it.
+/// `/ps/kill` refuses pids `<= 1`, pid `4`, pids `> i32::MAX` (which wrap negative in `kill`),
+/// this process and its supervisor (`chain[1]`); a tree kill also refuses any ancestor of ours,
+/// since the walk would take us down with it.
 pub fn kill_guard(pid: u32, tree: bool, chain: &[u32]) -> Res<()> {
     let ours = chain.first() == Some(&pid) || chain.get(1) == Some(&pid);
-    if pid == 0 || pid == 4 || ours || (tree && chain.contains(&pid)) {
+    if pid <= 1 || pid == 4 || pid > i32::MAX as u32 || ours || (tree && chain.contains(&pid)) {
         return Err(ApiErr::msg(
             403,
             "refusing to kill the helper, its supervisor or a system process",
@@ -125,10 +126,26 @@ pub fn close_selector(hwnd: Option<i64>, pid: Option<u32>, process: Option<&str>
 
 /// `/close` `timeout_ms`: at most two minutes.
 pub fn close_timeout(ms: u64) -> Res<u64> {
-    if ms > 120_000 {
-        return Err(bad("timeout_ms must be at most 120000"));
+    timeout_ms(ms, 120_000)
+}
+
+/// Validates a millisecond timeout against an upper cap.
+pub fn timeout_ms(ms: u64, max: u64) -> Res<u64> {
+    if ms > max {
+        return Err(bad(format!("timeout_ms must be at most {max}")));
     }
     Ok(ms)
+}
+
+/// `/ui/tree` bounds: depth at most 64 (UIA/AT-SPI recursion), nodes in `1..=10_000`.
+pub fn ui_tree(max_depth: u32, max_nodes: usize) -> Res<(u32, usize)> {
+    if max_depth > 64 {
+        return Err(bad("max_depth must be at most 64"));
+    }
+    if !(1..=10_000).contains(&max_nodes) {
+        return Err(bad("max_nodes must be between 1 and 10000"));
+    }
+    Ok((max_depth, max_nodes))
 }
 
 #[cfg(test)]
@@ -196,7 +213,10 @@ mod tests {
         let chain = [100, 50, 10];
         for (pid, tree) in [
             (0, false),
+            (1, false),
             (4, false),
+            (i32::MAX as u32 + 1, false),
+            (u32::MAX, false),
             (100, false),
             (50, false),
             (10, true),
@@ -210,6 +230,7 @@ mod tests {
         }
         assert!(kill_guard(10, false, &chain).is_ok());
         assert!(kill_guard(777, true, &chain).is_ok());
+        assert!(kill_guard(i32::MAX as u32, false, &chain).is_ok());
     }
 
     #[test]
@@ -244,5 +265,31 @@ mod tests {
         assert!(!Sel::Process("note".into()).matches(9, 1, "Notepad.exe"));
         assert_eq!(code(close_timeout(120_001).err().unwrap()), 400);
         assert_eq!(close_timeout(5000).unwrap(), 5000);
+    }
+
+    #[test]
+    fn timeout_ms_enforces_upper_bound() {
+        assert_eq!(timeout_ms(0, 3_600_000).unwrap(), 0);
+        assert_eq!(timeout_ms(3_600_000, 3_600_000).unwrap(), 3_600_000);
+        assert_eq!(timeout_ms(600_000, 600_000).unwrap(), 600_000);
+        assert_eq!(code(timeout_ms(3_600_001, 3_600_000).err().unwrap()), 400);
+        assert_eq!(code(timeout_ms(600_001, 600_000).err().unwrap()), 400);
+        assert_eq!(code(timeout_ms(u64::MAX, 120_000).err().unwrap()), 400);
+    }
+
+    #[test]
+    fn ui_tree_bounds_depth_and_nodes() {
+        assert_eq!(ui_tree(0, 1).unwrap(), (0, 1));
+        assert_eq!(ui_tree(8, 400).unwrap(), (8, 400));
+        assert_eq!(ui_tree(64, 10_000).unwrap(), (64, 10_000));
+        for (d, n) in [
+            (65, 400),
+            (u32::MAX, 400),
+            (8, 0),
+            (8, 10_001),
+            (8, usize::MAX),
+        ] {
+            assert_eq!(code(ui_tree(d, n).err().unwrap()), 400, "{d} {n}");
+        }
     }
 }

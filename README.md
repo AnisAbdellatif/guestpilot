@@ -12,7 +12,7 @@ lifecycle, guest commands with real output, fast file transfer, screenshots, key
 | `vm_screenshot` | guest screen as PNG; with the helper also one window (`hwnd`) and `max_width` | Windows helper, or QMP + Full Disk Access + a non-GL display |
 | `vm_key`, `vm_type`, `vm_click`, `vm_scroll` | keyboard and absolute mouse; `vm_type` follows the guest's layout | QMP |
 | `vm_layout` | detect the guest's keyboard layout | guest agent |
-| `vm_paste`, `vm_clipboard` | put any text on the user's clipboard (and Ctrl+V), or read it | Windows helper; QMP for paste |
+| `vm_paste`, `vm_clipboard` | put any text on the user's clipboard (and Ctrl/Cmd+V in the same helper call), or read it | helper (Windows, Linux X11, macOS) |
 | `vm_run_user` | start a program as the user, an elevated admin (`as_="admin"`, no prompt) or SYSTEM (GUI apps too), optionally wait for its output | Windows helper |
 | `vm_uac` | inspect / allow / deny a UAC prompt on the secure desktop; QMP keys as fallback | Windows helper (QMP fallback) |
 | `vm_windows`, `vm_window` | list top-level windows; focus / minimize / maximize / restore / close one | Windows helper |
@@ -38,11 +38,13 @@ guest agent or QEMU monitor.
 - **UTM's AppleScript API** handles lifecycle, snapshots and configuration, and runs guest
   commands with `execute … with output capturing` plus `get result`. `utmctl exec` throws the
   output and exit code away.
-- **QMP over loopback TCP** handles screenshots and input. UTM keeps its own QMP connection
-  inside SPICE, so each VM gets an extra `-qmp tcp:127.0.0.1:<port>,server,nowait`.
-  - The port is derived from the VM's UUID.
-  - QEMU's sandbox refuses Unix sockets outside its container, which is why it's TCP.
-  - QMP has no authentication, so it never listens on anything but 127.0.0.1.
+- **QMP over a Unix socket** handles screenshots and input. UTM keeps its own QMP connection
+  inside SPICE, so each VM gets an extra `-qmp unix:<socket>,server,nowait`.
+  - The socket lives in QEMUHelper's own container
+    (`~/Library/Containers/com.utmapp.QEMUHelper/Data/tmp/q<hash of the VM UUID>.sock`): QEMU's
+    sandbox refuses sockets elsewhere, and other local users can't reach it (QMP has no authentication).
+  - Every session first asks `query-uuid` and refuses to send input when the answer isn't the VM's UUID.
+  - VMs set up with the old loopback-TCP argument: stop them and call `vm_enable_qmp` again.
 - **Screenshots** use `screendump`. QEMU can only write inside the QEMUHelper container
   (`~/Library/Containers/com.utmapp.QEMUHelper/Data/Documents/utm-mcp`), and macOS protects
   that folder from other apps. The app hosting this server (terminal, Claude, T3 Code…) therefore
@@ -53,16 +55,20 @@ guest agent or QEMU monitor.
     path (and so the `vm_uac` fallback's screenshot) only works with a non-GL display device
     (untested here).
 - **File transfer** runs a one-shot HTTP server on the host's VM-facing address with a random
-  path; the guest runs `curl` through `vm_exec`. The guest-agent file channel manages only
+  path; the guest runs `curl` through `vm_exec`, which reads the URL from stdin (`curl -K -`), so it
+  never shows on the guest's command line. A pull is written to a temporary file and kept only when
+  the transfer completed for our own request; if someone else on the VM network claimed the URL first,
+  the transfer fails and the data is discarded. The guest-agent file channel manages only
   a few hundred KB/s.
 
 - **The Windows helper** (`helper/`, Rust, `utm-helper.exe`) runs as SYSTEM *inside the logged-in
   user's session* (the SYSTEM guest agent sits in session 0 and can't see the desktop) and serves
-  JSON over HTTP on port 47123 of the VM network. `vm_helper_install` pushes it, writes a random
+  JSON over HTTPS on port 47123 of the VM network. `vm_helper_install` pushes it, writes a random
   token, starts it from a boot-time SYSTEM scheduled task and opens the firewall for the local
-  subnet. The host calls it with `Authorization: Bearer <token>`. Endpoints, process model and
+  subnet. The host calls it with `Authorization: Bearer <token>`, over TLS pinned to the helper's
+  self-signed certificate (see [Security](#security)). Endpoints, process model and
   security notes: [`helper/README.md`](helper/README.md). The OS work is the public crate
-  [desktop-kit](https://github.com/AnisAbdellatif/desktop-kit) (git tag `v0.2.0`), which `helper/`
+  [desktop-kit](https://github.com/AnisAbdellatif/desktop-kit) (git tag `v0.6.0-beta.2`), which `helper/`
   fetches from GitHub at build time.
   - The task runs `utm-helper.exe --supervise` (session 0), which keeps a `--session` child alive
     in the console user's session and respawns it when it dies or the session changes.
@@ -75,15 +81,18 @@ guest agent or QEMU monitor.
 - **The macOS helper** (Apple Virtualization VMs, `utm-helper-macos-{arm64,x64}`) works without a guest
   agent, QMP or the other tools' channel: enable Remote Login in the guest, authorize a key
   and set `UTM_MCP_SSH_USER` (and `UTM_MCP_SSH_KEY`) for the MCP server. `vm_exec`, `vm_push` and `vm_pull`
-  then run over SSH (key only, no password), and `vm_helper_install` makes a LaunchAgent
+  then run over SSH (key only, no password; the guest's host key is pinned per VM on first use in
+  `~/.local/state/utm-mcp/known_hosts`, and a changed key fails the call), and `vm_helper_install` makes a LaunchAgent
   `com.utm-mcp.helper` in the user's GUI session (token in `~/Library/Application Support/utm-mcp/`).
   - Works: `vm_run_user` (`as_=user` only), jobs, `vm_ps`/`vm_kill`, `vm_clipboard`/`vm_paste`, `vm_info`,
     `vm_screenshot`, `vm_windows`/`vm_window`/`vm_wait`/`vm_close`, `vm_ui_tree`/`vm_ui_act` (Accessibility API),
     and input without QMP: `vm_click`, `vm_type` (Unicode, any layout), `vm_key` (`cmd-space`; meta = Command,
     alt = Option), `vm_scroll`, `vm_paste` (Cmd+V). Coordinates are physical pixels of the main display.
   - Grant **Accessibility** and **Screen & System Audio Recording** to `utm-helper` once in System Settings
-    (`vm_info` shows `permissions`). `vm_helper_install` signs the binary with a stable self-signed identity
-    (own keychain, empty password) so the grants survive updates; an ad-hoc signature would lose them on every build.
+    (`vm_info` shows `permissions`). `vm_helper_install` signs the binary on the host, with hardened runtime,
+    using a stable self-signed identity kept in a host keychain in `~/.local/state/utm-mcp` (random password,
+    0600), so the grants survive updates; an ad-hoc signature would lose them on every build. A release binary
+    already signed with a Developer ID is pushed as is. No signing key is kept in the guest.
   - Limits: `as_` admin/system and UAC are 422; main display only; maximize resizes (not full screen); no
     input at the login window or a locked screen (the helper is a per-user LaunchAgent: use auto-login).
   - `vm_reboot` asks UTM for a clean shutdown. Jobs live in `/private/tmp/utm-mcp-jobs` (cleared on reboot).
@@ -91,7 +100,9 @@ guest agent or QEMU monitor.
   `utm-helper-linux-{arm64,x64}`. `vm_helper_install` pushes it to `/var/lib/utm-mcp/` (0700 root),
   generates the token inside the guest (it never appears on a command line) and enables the systemd
   unit `utm-mcp-helper` (root, `Restart=always`), whose `--supervise` process keeps a `--session`
-  child with the graphical session's `DISPLAY`/`XAUTHORITY`. Targets X11 (tested on Xubuntu/XFCE).
+  child with the graphical session's `DISPLAY`/`XAUTHORITY`. Those variables are checked before root uses them
+  (local display only, the user's own bus and runtime dir); the Xauthority cookie is copied to a root-only file
+  in `/run/desktop-kit`. Targets X11 (tested on Xubuntu/XFCE).
   - Works: `vm_run_user` (`as_`: `user` = the session user with their desktop env, `admin` = root
     with that env, `system` = root without a desktop), jobs, `vm_ps`/`vm_kill`, `vm_clipboard`/`vm_paste`,
     `vm_info`, `vm_wait` (except `for_="uac"`), and on X11 `vm_screenshot` (incl. `hwnd`),
@@ -173,7 +184,6 @@ UTM_MCP_LIBVIRT=qemu+ssh://ts-homeserver/system
 - The helper's folder `C:\ProgramData\utm-mcp` is readable and writable only by SYSTEM and
   Administrators. The helper itself is SYSTEM: anyone on the VM subnet who has the token can run
   programs as SYSTEM, or as the user's elevated token, with no prompt. Meant for test VMs only.
-  Clipboard on Linux guests isn't supported.
 - On Windows, use `curl.exe` rather than `Invoke-WebRequest`. In Windows PowerShell 5.1 the
   latter is around 10× slower and can hang.
 
@@ -208,6 +218,21 @@ password) can only be denied; a password is never typed.
 On Linux the helper runs as **root** with the token in `/var/lib/utm-mcp/token` (0600, root only);
 the installer opens port 47123 for the host's address when ufw or firewalld is active (any other guest
 firewall must admit it); `vm_helper_uninstall` removes the rule, the unit and `/var/lib/utm-mcp`.
+
+How the host trusts what it talks to:
+- **Helper:** TLS with a self-signed certificate the helper generates in the guest next to its token.
+  The host reads the certificate over the guest agent (or SSH on macOS), pins its SHA-256 per VM UUID in
+  `~/.local/state/utm-mcp/helper-pins.json`, and checks it before sending the token. When a VM shows an
+  unknown certificate or one already pinned to another VM (a clone, a restored snapshot), the host
+  regenerates the token and the certificate in that guest first. A mismatch on the network means
+  something else holds port 47123: the call fails and `vm_helper_install` restarts the helper.
+- The helper only accepts connections from outside the guest: loopback and the guest's own addresses
+  are refused, so local guest processes can't reach it even with the token.
+- **SSH (macOS guests):** host key pinned per VM on first use (see above).
+- **QMP:** a Unix socket in QEMUHelper's container plus a `query-uuid` check (see How it works).
+- GUI programs started with `as_="admin"` (Linux, root) or `as_="system"` (Windows) run on the user's
+  desktop, where the user's other programs can send them input. Keep them short-lived and close them
+  with `vm_close` / `vm_kill` when done.
 
 ## Develop
 

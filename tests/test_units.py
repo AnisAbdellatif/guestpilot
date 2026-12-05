@@ -1,7 +1,11 @@
+import io
 import json
+import shutil
 import socket
+import tempfile
 import threading
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -49,49 +53,61 @@ def test_png_size_reads_ihdr():
     assert qmp.png_size(header) == (1280, 800)
 
 
-def test_port_is_stable_and_in_range():
-    assert qmp.port("abc") == qmp.port("abc")
-    assert qmp.PORT_BASE <= qmp.port("20D816EE-5E86-4907-8FE6-6B0014C9DBBB") < qmp.PORT_BASE + qmp.PORT_RANGE
+def test_sock_path_is_stable_and_case_insensitive(monkeypatch):
+    monkeypatch.setattr(qmp, "SOCK_DIR", Path("/tmp/utm-test"))
+    assert qmp.sock_path("abc") == qmp.sock_path("ABC")
+    assert qmp.sock_path("20D816EE-5E86-4907-8FE6-6B0014C9DBBB").name.startswith("q")
 
 
-def fake_qmp(monkeypatch, replies):
-    """A one-connection QMP server; returns the list of commands it received."""
-    srv = socket.create_server(("127.0.0.1", 0))
-    monkeypatch.setattr(qmp, "port", lambda _: srv.getsockname()[1])
+def fake_qmp(monkeypatch, replies, vm_id="vm"):
+    """A one-connection unix-socket QMP server; returns the list of commands it received."""
+    d = tempfile.mkdtemp(dir="/tmp")
+    monkeypatch.setattr(qmp, "SOCK_DIR", Path(d))
+    sock_file = qmp.sock_path(vm_id)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_file))
+    srv.listen(1)
     seen = []
 
     def serve():
-        conn, _ = srv.accept()
-        with conn, conn.makefile("rw") as f:
-            f.write(json.dumps({"QMP": {}}) + "\n")
-            f.flush()
-            for reply in replies:
-                seen.append(json.loads(f.readline()))
-                f.write(json.dumps({"event": "NOISE"}) + "\n" + json.dumps(reply) + "\n")
+        try:
+            conn, _ = srv.accept()
+            with conn, conn.makefile("rw") as f:
+                f.write(json.dumps({"QMP": {}}) + "\n")
                 f.flush()
-        srv.close()
+                for reply in replies:
+                    seen.append(json.loads(f.readline()))
+                    f.write(json.dumps({"event": "NOISE"}) + "\n" + json.dumps(reply) + "\n")
+                    f.flush()
+        finally:
+            srv.close()
+            shutil.rmtree(d, ignore_errors=True)
 
     threading.Thread(target=serve, daemon=True).start()
     return seen
 
 
 def test_run_sends_capabilities_first_and_skips_events(monkeypatch, utm_qmp):
-    seen = fake_qmp(monkeypatch, [{"return": {}}, {"return": {}}, {"return": {"ok": 1}}])
+    seen = fake_qmp(monkeypatch, [{"return": {}}, {"return": {"UUID": "vm"}}, {"return": {}}, {"return": {"ok": 1}}])
     qmp.send_keys("vm", ["ctrl-alt-delete", "ret"])
-    assert [m["execute"] for m in seen] == ["qmp_capabilities", "send-key", "send-key"]
-    assert [k["data"] for k in seen[1]["arguments"]["keys"]] == ["ctrl", "alt", "delete"]
+    assert [m["execute"] for m in seen] == ["qmp_capabilities", "query-uuid", "send-key", "send-key"]
+    assert [k["data"] for k in seen[2]["arguments"]["keys"]] == ["ctrl", "alt", "delete"]
 
 
 def test_run_raises_qmp_errors(monkeypatch, utm_qmp):
-    fake_qmp(monkeypatch, [{"return": {}}, {"error": {"class": "GenericError", "desc": "nope"}}])
+    fake_qmp(monkeypatch, [{"return": {}}, {"return": {"UUID": "vm"}}, {"error": {"class": "GenericError", "desc": "nope"}}])
     with pytest.raises(qmp.QmpError, match="nope"):
         qmp.execute("vm", "screendump", {})
 
 
 def test_unreachable_qmp_says_how_to_fix(monkeypatch, utm_qmp):
-    monkeypatch.setattr(qmp, "port", lambda _: 1)
-    with pytest.raises(qmp.QmpError, match="vm_enable_qmp"):
-        qmp.execute("vm", "query-status")
+    d = tempfile.mkdtemp(dir="/tmp")
+    try:
+        monkeypatch.setattr(qmp, "SOCK_DIR", Path(d))
+        with pytest.raises(qmp.QmpError, match="vm_enable_qmp"):
+            qmp.execute("vm", "query-status")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def test_serve_once_download_and_upload(tmp_path):
@@ -107,13 +123,16 @@ def test_serve_once_download_and_upload(tmp_path):
 
     dst = tmp_path / "dst.bin"
     put = lambda url: urllib.request.urlopen(urllib.request.Request(url, data=b"payload", method="PUT"))
-    transfer.serve_once("127.0.0.1", dst, True, put)
-    assert dst.read_bytes() == b"payload"
+    res = transfer.serve_once("127.0.0.1", dst, True, put)
+    assert not dst.exists()
+    assert res.claimed and res.complete and res.part is not None
+    assert res.part.read_bytes() == b"payload"
+    res.part.unlink()
 
 
 def test_curl_argv_picks_windows_curl_by_path():
-    assert transfer.curl_argv(r"C:\t\a.zip", "http://h/x", False)[:2] == ["curl.exe", "-sSf"]
-    assert transfer.curl_argv("/tmp/a", "http://h/x", True) == ["curl", "-sSf", "-T", "/tmp/a", "http://h/x"]
+    assert transfer.curl_argv(r"C:\t\a.zip", False) == ["curl.exe", "-sSf", "-K", "-", "-o", r"C:\t\a.zip"]
+    assert transfer.curl_argv("/tmp/a", True)[3:] == ["sh", "/tmp/a", "-T"]
 
 
 def test_ppm_to_png_keeps_pixels_even_when_data_starts_with_whitespace():
@@ -152,3 +171,34 @@ def test_send_keys_waits_for_the_guest_to_drain_the_queue(monkeypatch):
     monkeypatch.setattr(qmp.time, "sleep", slept.append)
     qmp.send_keys("vm", ["a"] * 100)
     assert slept[0] >= 100 * qmp.DRAIN_PER_COMBO - 0.5
+
+
+def test_read_reply_rejects_malformed_or_oversized_lines():
+    for bad in (
+        "",
+        "not json\n",
+        "[]\n",
+        "123\n",
+        '"str"\n',
+        "null\n",
+        '{"error": "boom"}\n',
+        '{"error": null}\n',
+        '{"error": 42}\n',
+        '{"error": []}\n',
+        '{"return": {}}',
+        '{"return": "' + "a" * (1 << 20) + '"}\n',
+    ):
+        with pytest.raises(qmp.QmpError):
+            qmp._read_reply(io.StringIO(bad))
+
+    with pytest.raises(qmp.QmpError, match="too large"):
+        qmp._read_reply(io.StringIO("x" * ((1 << 20) + 1) + "\n"))
+
+    with pytest.raises(qmp.QmpError, match="GenericError: boom"):
+        qmp._read_reply(io.StringIO('{"error": {"class": "GenericError", "desc": "boom"}}\n'))
+
+    exact_limit = '{"return": "' + "a" * ((1 << 20) - len('{"return": ""}\n')) + '"}\n'
+    assert len(exact_limit) == (1 << 20)
+    assert qmp._read_reply(io.StringIO('{"event": "NOISE"}\n' + exact_limit)) == "a" * (
+        (1 << 20) - len('{"return": ""}\n')
+    )

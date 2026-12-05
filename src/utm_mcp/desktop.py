@@ -34,7 +34,9 @@ async def vm_run_user(
     same user elevated (no UAC prompt appears; 403 if they are not an administrator); "system"
     NT AUTHORITY\\SYSTEM. Linux: "user" the session user with their desktop env; "admin" root with
     that desktop env (HOME=/root); "system" root without a desktop. Linux needs a graphical
-    session for user/admin; show is ignored."""
+    session for user/admin; show is ignored. GUI windows started with as_="admin" (Linux X11) or
+    as_="system" (Windows) share the logged-in console/desktop session, where user processes can
+    interact with them; keep them short-lived and close them promptly with vm_close or vm_kill."""
     body = {"argv": argv, "wait": wait, "timeout_ms": timeout * 1000, "show": show, "as": as_}
     return await _call(vm, "POST", "/run", body, timeout + 30)
 
@@ -120,17 +122,17 @@ async def vm_uac(vm: str, action: str = "inspect", timeout: int = 10) -> list | 
     allow / deny: clicks Yes / No and waits for the desktop to come back. Credential prompts (a
     non-admin user) can only be denied; allow is refused. To test the flow, start an elevation as the user, e.g.
     vm_run_user(["powershell.exe", "-Command", "Start-Process cmd.exe -Verb RunAs"], wait=False),
-    then vm_wait(for_="uac"). Without the helper (or when it errors with 5xx) it falls back to
+    then vm_wait(for_="uac"). Without the helper (or when /info errors with 5xx) it falls back to
     QMP keys / screenshot and says so; for admin programs without any prompt use as_="admin"."""
     vm_id = (await asyncio.to_thread(vms.find, vm)).id
     try:
         # a stopped helper drops packets (Windows firewall), so /uac alone would hang for timeout+30 s
         await _call(vm, "GET", "/info", timeout=3)
-        out = await _call(vm, "POST", "/uac", {"action": action, "timeout_ms": timeout * 1000}, timeout + 30)
     except guest.HelperError as e:
         if e.code is not None and e.code < 500:
             raise
         return await _uac_via_qmp(vm_id, action, e)
+    out = await _call(vm, "POST", "/uac", {"action": action, "timeout_ms": timeout * 1000}, timeout + 30)
     if action == "inspect":
         return [Image(data=base64.b64decode(out.pop("screenshot")), format="png"), _compact(out)]
     return out

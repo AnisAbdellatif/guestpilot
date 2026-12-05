@@ -102,8 +102,9 @@ class LibvirtBackend:
                     found.append(ip)
         return found
 
-    def execute(self, vm: Vm, argv: list[str], timeout: float) -> ExecResult:
-        pid = self._agent(vm, "guest-exec", path=argv[0], arg=argv[1:], **{"capture-output": True})["pid"]
+    def execute(self, vm: Vm, argv: list[str], timeout: float, input: str | None = None) -> ExecResult:
+        extra = {"input-data": base64.b64encode(input.encode()).decode()} if input is not None else {}
+        pid = self._agent(vm, "guest-exec", path=argv[0], arg=argv[1:], **{"capture-output": True}, **extra)["pid"]
         deadline, delay = time.monotonic() + timeout, 0.1
         while not (st := self._agent(vm, "guest-exec-status", pid=pid))["exited"]:
             if time.monotonic() >= deadline:

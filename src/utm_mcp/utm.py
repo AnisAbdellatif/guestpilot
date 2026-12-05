@@ -5,12 +5,24 @@ output capturing` + `get result` pair returns both, so everything here goes thro
 Arguments travel as argv, never interpolated into the script, so no quoting issues.
 """
 
+import contextlib
+import ipaddress
 import os
+import selectors
 import shlex
 import subprocess
+import time
 from pathlib import Path
 
 from .vms import ExecResult, Vm, VmError, check_snapshot, check_stop  # noqa: F401  (re-exported: callers and tests still say utm.Vm)
+
+STATE_DIR = Path(os.environ.get("UTM_MCP_STATE") or Path.home() / ".local/state/utm-mcp")
+
+
+def state_dir() -> Path:
+    """Host-side state (helper cert pins, ssh known_hosts, signing keychain), private to the user."""
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return STATE_DIR
 
 SEP = "\x1f"  # ASCII unit separator: never appears in VM names or command output in practice
 
@@ -77,9 +89,16 @@ on run argv
   set exe to item 3 of argv
   set args to {}
   if (count of argv) > 3 then set args to items 4 thru -1 of argv
+  set hasInput to (system attribute "UTM_MCP_HAS_INPUT") is "1"
+  set stdinText to ""
+  if hasInput then set stdinText to system attribute "UTM_MCP_INPUT"
   set s to character id 31
   tell application "UTM"
-    set p to execute vm at exe with arguments args with output capturing
+    if hasInput then
+      set p to execute vm at exe with arguments args using input stdinText with output capturing
+    else
+      set p to execute vm at exe with arguments args with output capturing
+    end if
     set waited to 0
     repeat
       set r to get result p
@@ -124,20 +143,35 @@ on run argv
 end run
 """
 
-_ADD_QEMU_ARG = _FIND + """
+_SET_QMP_ARG = _FIND + """
 on run argv
   set vm to my findVM(item 1 of argv)
   set arg to item 2 of argv
   tell application "UTM"
     set conf to configuration of vm
     set qargs to qemu additional arguments of conf
-    repeat with a in qargs
-      if argument string of a is arg then return "present"
-    end repeat
-    set end of qargs to {argument string:arg}
-    set qemu additional arguments of conf to qargs
+    set kept to {}
+    set found to false
+    set removed to false
+    considering case
+      repeat with a in qargs
+        set s to argument string of a
+        if s is arg then
+          set found to true
+          set end of kept to contents of a
+        else if s starts with "-qmp " then
+          set removed to true
+        else
+          set end of kept to contents of a
+        end if
+      end repeat
+    end considering
+    if found and not removed then return "present"
+    if not found then set end of kept to {argument string:arg}
+    set qemu additional arguments of conf to kept
     update configuration vm with conf
   end tell
+  if removed then return "replaced"
   return "added"
 end run
 """
@@ -146,11 +180,12 @@ end run
 UtmError = VmError  # the old name, still raised and caught across the tree
 
 
-def osa(script: str, *args: str, timeout: float = 120) -> str:
+def osa(script: str, *args: str, timeout: float = 120, env: dict | None = None) -> str:
     """Runs an AppleScript with `args` as argv and returns its result text."""
+    run_env = {**os.environ, **env} if env is not None else None
     try:
         r = subprocess.run(
-            ["osascript", "-", *args], input=script, capture_output=True, text=True, timeout=timeout
+            ["osascript", "-", *args], input=script, capture_output=True, text=True, timeout=timeout, env=run_env
         )
     except subprocess.TimeoutExpired as e:
         raise UtmError(f"osascript timed out after {timeout:.0f}s") from e
@@ -183,38 +218,102 @@ def ips(vm: str) -> list[str]:
     return [ip for ip in osa(_IP, vm).splitlines() if ip]
 
 
-def _ssh(vm: str, argv: list[str], timeout: float) -> ExecResult:
+MAX_OUT = 1 << 20  # per stream: beyond this the guest's output is dropped and ssh is killed
+
+
+def _capped(cmd: list[str], timeout: float, input: bytes | None = None) -> ExecResult:
+    stdin = subprocess.PIPE if input is not None else subprocess.DEVNULL
+    p = subprocess.Popen(cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    bufs = {p.stdout.fileno(): bytearray(), p.stderr.fileno(): bytearray()}
+    deadline, full = time.monotonic() + timeout, False
+    with p, selectors.DefaultSelector() as sel:
+        if input is not None:
+            assert p.stdin is not None
+            try:
+                p.stdin.write(input)
+            except BrokenPipeError:
+                pass
+            finally:
+                with contextlib.suppress(BrokenPipeError):
+                    p.stdin.close()
+        for fd in bufs:
+            sel.register(fd, selectors.EVENT_READ)
+        while sel.get_map() and not full:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                p.kill()
+                p.wait()
+                return ExecResult(None, "", "still running after the timeout (the ssh session was dropped)", True)
+            for k, _ in sel.select(left):
+                chunk = os.read(k.fd, 65536)
+                if not chunk:
+                    sel.unregister(k.fd)
+                    continue
+                b = bufs[k.fd]
+                b += chunk[: MAX_OUT - len(b)]
+                full = full or len(b) >= MAX_OUT
+        if full:
+            p.kill()
+        code = p.wait()
+    out, err = (bytes(b).decode(errors="replace") for b in bufs.values())
+    if full:
+        return ExecResult(None, out, err + "\n[output over 1 MiB per stream: truncated, ssh session dropped]", False)
+    return ExecResult(code, out, err, False)
+
+
+def _usable_ipv4(ip: str) -> bool:
+    """True when `ip` is a valid, routable IPv4 address (not loopback, link-local, multicast, or unspecified)."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return addr.version == 4 and not (
+        addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified
+    )
+
+
+def _ssh(vm_id: str, argv: list[str], timeout: float, input: str | None = None) -> ExecResult:
     """Apple Virtualization guests have no guest agent: run over SSH as UTM_MCP_SSH_USER (key
-    UTM_MCP_SSH_KEY, else the usual ones; never a password). The host key is not pinned
-    (shortcut: a local VM whose address gets reused; pin it if the network isn't yours)."""
+    UTM_MCP_SSH_KEY, else the usual ones; never a password). Host keys are pinned per VM in
+    state_dir()/known_hosts (trust on first use via HostKeyAlias)."""
     user = os.environ.get("UTM_MCP_SSH_USER")
     if not user:
         raise UtmError("Apple-backend VMs have no guest agent: enable Remote Login in the guest, authorize a key and set UTM_MCP_SSH_USER (and UTM_MCP_SSH_KEY)")
-    ip = next((i for i in ips(vm) if "." in i), None)
+    ip = next((i for i in ips(vm_id) if _usable_ipv4(i)), None)
     if ip is None:
         raise UtmError("the guest reports no IPv4 address")
+    known_hosts = state_dir() / "known_hosts"
     key = os.environ.get("UTM_MCP_SSH_KEY")
-    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+    cmd = ["ssh", "-a", "-x", "-o", "ClearAllForwardings=yes",
+           "-o", "BatchMode=yes",
+           "-o", f"HostKeyAlias=utm-{vm_id}",
+           "-o", f"UserKnownHostsFile={known_hosts}",
+           "-o", "StrictHostKeyChecking=accept-new",
            "-o", "LogLevel=ERROR", "-o", f"ConnectTimeout={min(int(timeout), 15)}",
-           *(["-i", key, "-o", "IdentitiesOnly=yes"] if key else []), f"{user}@{ip}", shlex.join(argv)]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        return ExecResult(None, "", "still running after the timeout (the ssh session was dropped)", True)
-    return ExecResult(r.returncode, r.stdout, r.stderr, False)
+           *(["-i", key, "-o", "IdentitiesOnly=yes"] if key else []), "--", f"{user}@{ip}", shlex.join(argv)]
+    r = _capped(cmd, timeout) if input is None else _capped(cmd, timeout, input.encode())
+    if r.exit_code == 255 and (
+        "Host key verification failed" in r.stderr or "REMOTE HOST IDENTIFICATION HAS CHANGED" in r.stderr
+    ):
+        raise UtmError(
+            f"the SSH host key of VM {vm_id} changed. If the guest was reinstalled, run: "
+            f"ssh-keygen -R utm-{vm_id} -f '{known_hosts}'"
+        )
+    return r
 
 
-def execute(vm: str, argv: list[str], timeout: float = 60) -> ExecResult:
+def execute(vm: str, argv: list[str], timeout: float = 60, input: str | None = None) -> ExecResult:
     """Runs argv[0] with argv[1:] in the guest (as the guest agent's user) and waits for it."""
     if not argv:
         raise UtmError("argv must name an executable")
-    return _exec(find(vm), argv, timeout)
+    return _exec(find(vm), argv, timeout, input)
 
 
-def _exec(vm: Vm, argv: list[str], timeout: float) -> ExecResult:
+def _exec(vm: Vm, argv: list[str], timeout: float, input: str | None = None) -> ExecResult:
     if vm.backend == "apple":
-        return _ssh(vm.id, argv, timeout)
-    return parse_exec(osa(_EXEC, vm.id, str(timeout), *argv, timeout=timeout + 60))
+        return _ssh(vm.id, argv, timeout, input)
+    env = {"UTM_MCP_HAS_INPUT": "1", "UTM_MCP_INPUT": input} if input is not None else None
+    return parse_exec(osa(_EXEC, vm.id, str(timeout), *argv, timeout=timeout + 60, env=env))
 
 
 def parse_exec(out: str) -> ExecResult:
@@ -230,9 +329,9 @@ def snapshots(vm: str, action: str, name: str = "") -> str:
     return osa(_SNAPSHOTS, vm, action, name, timeout=600)
 
 
-def add_qemu_arg(vm: str, arg: str) -> bool:
-    """Appends an extra QEMU argument to a stopped VM's config; False if it was already there."""
-    return osa(_ADD_QEMU_ARG, vm, arg) == "added"
+def set_qmp_arg(vm: str, arg: str) -> str:
+    """Sets a VM's -qmp argument, dropping older -qmp entries; returns 'added', 'replaced' or 'present'."""
+    return osa(_SET_QMP_ARG, vm, arg)
 
 
 class UtmBackend:
@@ -251,8 +350,8 @@ class UtmBackend:
     def ips(self, vm: Vm) -> list[str]:
         return ips(vm.id)
 
-    def execute(self, vm: Vm, argv: list[str], timeout: float) -> ExecResult:
-        return _exec(vm, argv, timeout)
+    def execute(self, vm: Vm, argv: list[str], timeout: float, input: str | None = None) -> ExecResult:
+        return _exec(vm, argv, timeout, input)
 
     def snapshots(self, vm: Vm, action: str, name: str) -> str:
         return snapshots(vm.id, action, name)
