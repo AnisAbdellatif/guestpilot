@@ -56,7 +56,7 @@ guest agent or QEMU monitor.
     read the scanout and the dump is **solid black**. Use the helper's screenshots there; the QMP
     path (and so the `vm_uac` fallback's screenshot) only works with a non-GL display device
     (untested here).
-- **File transfer** runs a one-shot HTTP server on the host's VM-facing address with a random
+- **File transfer** for UTM QEMU guests runs a one-shot HTTP server on the host's VM-facing address with a random
   path; the guest runs `curl` through `vm_exec`, which reads the URL from stdin (`curl -K -`), so it
   never shows on the guest's command line. A pull is written to a temporary file and kept only when
   the transfer completed for our own request; if someone else on the VM network claimed the URL first,
@@ -86,6 +86,11 @@ guest agent or QEMU monitor.
   then run over SSH (key only, no password; the guest's host key is pinned per VM on first use in
   `~/.local/state/guestpilot/known_hosts`, and a changed key fails the call), and `vm_helper_install` makes a LaunchAgent
   `com.guestpilot.agent` in the user's GUI session (token in `~/Library/Application Support/guestpilot/`).
+  File bytes stream through that authenticated SSH connection, never HTTP. Pulls replace the host file
+  only after SSH succeeds; pushes stage beside the guest destination and verify the expected byte count
+  before renaming. Transfers time out after one hour. Normal failures remove staging files; a lost SSH
+  connection or guest crash can leave a guest-side `*.guestpilot.*` temp file for manual cleanup.
+  Updating the helper preserves current job history; explicit uninstall removes it.
   - Works: `vm_run_user` (`as_=user` only), jobs, `vm_ps`/`vm_kill`, `vm_clipboard`/`vm_paste`, `vm_info`,
     `vm_screenshot`, `vm_windows`/`vm_window`/`vm_wait`/`vm_close`, `vm_ui_tree`/`vm_ui_act` (Accessibility API),
     and input without QMP: `vm_click`, `vm_type` (Unicode, any layout), `vm_key` (`cmd-space`; meta = Command,
@@ -242,7 +247,10 @@ How the host trusts what it talks to:
   something else holds port 47123: the call fails and `vm_helper_install` restarts the helper.
 - The helper only accepts connections from outside the guest: loopback and the guest's own addresses
   are refused, so local guest processes can't reach it even with the token.
-- **SSH (macOS guests):** host key pinned per VM on first use (see above).
+- **SSH (macOS guests):** host key pinned per VM on first use (see above); command and file bytes
+  use the same encrypted channel and key policy, with no HTTP fallback.
+- Helper pin updates use a sibling advisory lock across host processes and atomically replace the JSON
+  snapshot. This protects distinct-VM updates; concurrent credential rotation of the same VM is not serialized.
 - **QMP:** a Unix socket in QEMUHelper's container plus a `query-uuid` check (see How it works).
 - GUI programs started with `as_="admin"` (Linux, root) or `as_="system"` (Windows) run on the user's
   desktop, where the user's other programs can send them input. Keep them short-lived and close them

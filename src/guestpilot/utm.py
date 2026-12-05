@@ -11,6 +11,7 @@ import os
 import selectors
 import shlex
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -272,7 +273,7 @@ def _usable_ipv4(ip: str) -> bool:
     )
 
 
-def _ssh(vm_id: str, argv: list[str], timeout: float, input: str | None = None) -> ExecResult:
+def _ssh_command(vm_id: str, argv: list[str], timeout: float) -> list[str]:
     """Apple Virtualization guests have no guest agent: run over SSH as GUESTPILOT_SSH_USER (key
     GUESTPILOT_SSH_KEY, else the usual ones; never a password). Host keys are pinned per VM in
     state_dir()/known_hosts (trust on first use via HostKeyAlias)."""
@@ -284,22 +285,74 @@ def _ssh(vm_id: str, argv: list[str], timeout: float, input: str | None = None) 
         raise UtmError("the guest reports no IPv4 address")
     known_hosts = state_dir() / "known_hosts"
     key = env("SSH_KEY")
-    cmd = ["ssh", "-a", "-x", "-o", "ClearAllForwardings=yes",
+    return ["ssh", "-a", "-x", "-o", "ClearAllForwardings=yes",
            "-o", "BatchMode=yes",
            "-o", f"HostKeyAlias=utm-{vm_id}",
            "-o", f"UserKnownHostsFile={known_hosts}",
            "-o", "StrictHostKeyChecking=accept-new",
            "-o", "LogLevel=ERROR", "-o", f"ConnectTimeout={min(int(timeout), 15)}",
            *(["-i", key, "-o", "IdentitiesOnly=yes"] if key else []), "--", f"{user}@{ip}", shlex.join(argv)]
-    r = _capped(cmd, timeout) if input is None else _capped(cmd, timeout, input.encode())
-    if r.exit_code == 255 and (
-        "Host key verification failed" in r.stderr or "REMOTE HOST IDENTIFICATION HAS CHANGED" in r.stderr
+
+
+def _check_ssh_key(vm_id: str, code: int | None, stderr: str) -> None:
+    if code == 255 and (
+        "Host key verification failed" in stderr or "REMOTE HOST IDENTIFICATION HAS CHANGED" in stderr
     ):
         raise UtmError(
             f"the SSH host key of VM {vm_id} changed. If the guest was reinstalled, run: "
-            f"ssh-keygen -R utm-{vm_id} -f '{known_hosts}'"
+            f"ssh-keygen -R utm-{vm_id} -f '{state_dir() / 'known_hosts'}'"
         )
+
+
+def _ssh(vm_id: str, argv: list[str], timeout: float, input: str | None = None) -> ExecResult:
+    cmd = _ssh_command(vm_id, argv, timeout)
+    r = _capped(cmd, timeout) if input is None else _capped(cmd, timeout, input.encode())
+    _check_ssh_key(vm_id, r.exit_code, r.stderr)
     return r
+
+
+# shortcut: a disconnected guest may retain its temp, add remote scavenging if orphan cleanup is needed.
+_SSH_PUSH = r'''p=$1
+case $p in /*|./*|../*) ;; *) p=./$p;; esac
+umask 077
+t=$(mktemp "$p.guestpilot.XXXXXX") || exit 1
+trap 'rm -f -- "$t"' 0
+trap 'exit 1' HUP INT TERM
+cat > "$t" && [ "$(wc -c < "$t")" -eq "$2" ] && mv -f -- "$t" "$p"
+'''
+
+
+def _ssh_transfer(vm_id: str, local: Path, guest_path: str, upload: bool) -> int:
+    timeout = 3600
+
+    def run(argv, stdin, stdout):
+        cmd = _ssh_command(vm_id, argv, timeout)
+        with tempfile.TemporaryFile() as err:
+            try:
+                r = subprocess.run(cmd, stdin=stdin, stdout=stdout, stderr=err, timeout=timeout)
+            except subprocess.TimeoutExpired as e:
+                raise UtmError(f"SSH transfer timed out after {timeout}s") from e
+            err.seek(0)
+            detail = err.read(8192).decode(errors="replace").strip()
+        _check_ssh_key(vm_id, r.returncode, detail)
+        if r.returncode != 0:
+            raise UtmError(f"SSH transfer failed (exit {r.returncode}): {detail}")
+
+    if not upload:
+        with local.open("rb") as src:
+            size = os.fstat(src.fileno()).st_size
+            run(["sh", "-c", _SSH_PUSH, "sh", guest_path, str(size)], src, subprocess.DEVNULL)
+        return size
+
+    part = tempfile.NamedTemporaryFile(dir=local.parent, prefix=f".{local.name}.", suffix=".part", delete=False)
+    try:
+        with part:
+            run(["sh", "-c", 'cat < "$1"', "sh", guest_path], subprocess.DEVNULL, part)
+            size = os.fstat(part.fileno()).st_size
+        os.replace(part.name, local)
+        return size
+    finally:
+        Path(part.name).unlink(missing_ok=True)
 
 
 def execute(vm: str, argv: list[str], timeout: float = 60, input: str | None = None) -> ExecResult:
@@ -367,6 +420,8 @@ class UtmBackend:
         return qmp._screendump_ppm(vm.id)
 
     def transfer(self, vm: Vm, local: Path, guest_path: str, upload: bool) -> int:
+        if vm.backend == "apple":
+            return _ssh_transfer(vm.id, local, guest_path, upload)
         from . import transfer
 
         return transfer.transfer(vm.id, local, guest_path, upload)

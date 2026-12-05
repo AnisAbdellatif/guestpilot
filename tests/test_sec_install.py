@@ -259,7 +259,7 @@ def test_installers_do_not_start_when_verify_fails(monkeypatch, tmp_path, os_kin
 
 
 def test_mac_uninstall_cleans_jobs_dir_only_when_owned_and_not_symlink(tmp_path):
-    script = guest._MAC_UNINSTALL.format(dir=guest.MAC_DIR, label=guest.MAC_LABEL, agent=guest.AGENT)
+    script = guest._MAC_UNINSTALL.format(dir=guest.MAC_DIR, label=guest.MAC_LABEL, agent=guest.AGENT, jobs="/private/tmp/guestpilot-jobs")
     assert 'j=/private/tmp/guestpilot-jobs; [ -O "$j" ] && [ ! -L "$j" ] && rm -rf "$j"' in script
     assert script.strip().endswith("echo ok")
 

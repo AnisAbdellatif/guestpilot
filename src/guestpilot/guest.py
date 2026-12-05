@@ -14,6 +14,8 @@ On Linux the same helper (static musl binary) runs as root from the systemd unit
 transfer and runs as a LaunchAgent in the user's GUI session.
 """
 
+import contextlib
+import fcntl
 import hashlib
 import http.client
 import importlib.metadata
@@ -43,7 +45,7 @@ AGENT = "guestpilot-agent"
 _LEGACY = {
     "win": dict(dir=r"C:\ProgramData\utm-mcp", task="utm-mcp-helper", agent="utm-helper"),
     "linux": dict(dir="/var/lib/utm-mcp", unit="utm-mcp-helper", agent="utm-helper", port=PORT),
-    "mac": dict(dir="$HOME/Library/Application Support/utm-mcp", label="com.utm-mcp.helper", agent="utm-helper"),
+    "mac": dict(dir="$HOME/Library/Application Support/utm-mcp", label="com.utm-mcp.helper", agent="utm-helper", jobs="/private/tmp/utm-mcp-jobs"),
 }
 BIN = Path(__file__).parent / "bin"
 RELEASES = "https://github.com/AnisAbdellatif/guestpilot/releases/download"
@@ -210,7 +212,7 @@ umask 077; d="{dir}"; rm -f "$d/token" "$d/cert.pem" "$d/key.pem" && head -c 32 
 _MAC_UNINSTALL = """
 launchctl bootout gui/$(id -u)/{label} 2>/dev/null; pkill -x {agent}
 rm -f "$HOME/Library/LaunchAgents/{label}.plist"; rm -rf "{dir}"
-j=/private/tmp/guestpilot-jobs; [ -O "$j" ] && [ ! -L "$j" ] && rm -rf "$j"
+j={jobs}; [ -O "$j" ] && [ ! -L "$j" ] && rm -rf "$j"
 echo ok
 """
 
@@ -303,15 +305,25 @@ def _save_pins(pins: dict[str, str]) -> None:
         raise
 
 
-def _set_pin(uuid: str, fp: str) -> None:
+@contextlib.contextmanager
+def _pin_writer():
     with _pins_lock:
+        # Lock a stable sibling: atomic replacement changes the JSON file's inode.
+        fd = os.open(_pins_path().with_suffix(".lock"), os.O_CREAT | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+
+def _set_pin(uuid: str, fp: str) -> None:
+    with _pin_writer():
         pins = _load_pins()
         pins[uuid] = fp
         _save_pins(pins)
 
 
 def _drop_pin(uuid: str) -> None:
-    with _pins_lock:
+    with _pin_writer():
         pins = _load_pins()
         if pins.pop(uuid, None) is not None:
             _save_pins(pins)
@@ -609,7 +621,7 @@ def uninstall_helper(vm: str) -> str:
     _conn.pop(vm, None)
     os_ = _os(vm)
     _remove_legacy(vm, os_)
-    _uninstall(vm, os_, {"win": dict(dir=DIR, task=TASK, agent=AGENT), "linux": dict(dir=LINUX_DIR, unit=UNIT, agent=AGENT, port=PORT), "mac": dict(dir=MAC_DIR, label=MAC_LABEL, agent=AGENT)}[os_])
+    _uninstall(vm, os_, {"win": dict(dir=DIR, task=TASK, agent=AGENT), "linux": dict(dir=LINUX_DIR, unit=UNIT, agent=AGENT, port=PORT), "mac": dict(dir=MAC_DIR, label=MAC_LABEL, agent=AGENT, jobs="/private/tmp/guestpilot-jobs")}[os_])
     uuid = vms.find(vm).id
     for k in (vm, uuid):  # _conn is keyed by whatever name or id the caller used
         _conn.pop(k, None)
