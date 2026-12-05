@@ -16,7 +16,7 @@ lifecycle, guest commands with real output, fast file transfer, screenshots, key
 | `vm_layout` | detect the guest's keyboard layout | guest agent |
 | `vm_paste`, `vm_clipboard` | put any text on the user's clipboard (and Ctrl/Cmd+V in the same helper call), or read it | helper (Windows, Linux X11, macOS) |
 | `vm_run_user` | start a program as the user, an elevated admin (`as_="admin"`, no prompt) or SYSTEM (GUI apps too), optionally wait for its output | Windows helper |
-| `vm_uac` | inspect / allow / deny a UAC prompt on the secure desktop; QMP keys as fallback | Windows helper (QMP fallback) |
+| `vm_uac` | inspect / allow / deny a UAC prompt on the secure desktop; without helper, screenshot-only inspect | Windows helper (QMP screenshot for inspect only) |
 | `vm_windows`, `vm_window` | list top-level windows; focus / minimize / maximize / restore / close one | Windows helper |
 | `vm_ui_tree`, `vm_ui_act` | read a window's UI Automation (Linux: AT-SPI) tree; invoke / set value / toggle / select a control by name | Windows or Linux helper |
 | `vm_wait` | wait for a window, its absence, foreground, a process exit, a UAC prompt or the screen to settle | Windows helper |
@@ -26,7 +26,7 @@ lifecycle, guest commands with real output, fast file transfer, screenshots, key
 | `vm_ps`, `vm_kill` | process list (name / user filter, memory order, optional CPU sampling), kill one or its tree | Windows helper |
 | `vm_events` | Windows event log as JSON (log, provider, level, time window, text filter) | guest agent |
 | `vm_tail` | last lines of a guest text file (Windows or Linux), capped at 256 KB | guest agent |
-| `vm_close` | close windows by hwnd / pid / process, answering "save changes?" prompts ("Don't save" by default), killing what stays open | Windows helper |
+| `vm_close` | close windows by hwnd / pid / process; answer verified in-target save prompts, leave ambiguous dialogs open, kill only safely scoped processes | helper |
 | `vm_info` | user, session (active/locked/uac), desktop, screens and scale, keyboard layout, foreground window | Windows helper |
 | `vm_helper_install` | install (or update) of the in-session helper; downloads the release binary if `bin/` lacks it | guest agent |
 | `vm_helper_uninstall` | stop the helper, remove its task/unit, firewall rule and files | guest agent |
@@ -156,7 +156,9 @@ GUESTPILOT_LIBVIRT=qemu+ssh://ts-homeserver/system
 - `vm_window focus` can fail while a shell flyout (Start, Search) is open; it reports `ok: false`.
 - Admin apps: `vm_run_user(as_="admin")` runs them elevated with no UAC prompt. To test the real
   prompt, start `Start-Process <exe> -Verb RunAs` as the user, `vm_wait(for_="uac")`, then
-  `vm_uac` (inspect, then allow / deny). Credential prompts (a non-admin user) are refused.
+  `vm_uac` (inspect, then allow / deny). Credential prompts (a non-admin user) cannot be allowed.
+  Without the helper, inspect returns only a QMP screenshot (no verified prompt identity); allow
+  and deny fail explicitly without sending keys.
 - Lock screen: `vm_info` reports session `locked` and screenshots show it. To unlock, invoke the
   `Lock Screen` pane (`id=InvokableLockContentControl`), then `set_value` the `Password` edit
   (`id=PasswordField_2`) and invoke `SubmitButton` with `vm_ui_act`.
@@ -180,10 +182,14 @@ GUESTPILOT_LIBVIRT=qemu+ssh://ts-homeserver/system
   and their process is verified gone; live, starting and uncertain jobs stay. Stop refuses live PIDs
   with missing/mismatched start times or failed process listing (409). The pinned process API still
   has a check-to-kill PID-reuse race and one-second start-time precision. Log chunks require at least 4 bytes.
-- `vm_close` finds a save prompt through UI Automation: a prompt drawn inside the window (WinUI
-  `ContentDialog`, Win11 Notepad) or a window of its own (Win32 MessageBox / TaskDialog), and
-  clicks "Don't save" by AutomationId (`SecondaryButton`, `CommandButton_7`), then by name
-  (`Don't save`, `Nicht speichern`, `No`, and on Linux `Close without Saving`, `Discard`, `Discard Changes`,
+- `vm_close` answers verified save prompts drawn inside selected windows (WinUI `ContentDialog`,
+  Win11 Notepad) through UI Automation. It never searches pre-existing non-target windows. The
+  current desktop-kit API cannot verify ownership of separate dialogs (Win32 MessageBox /
+  TaskDialog included): newly appearing windows are returned in `left`, without clicking or
+  killing through the ambiguity, even with `kill=True`. With `hwnd`, a process with remaining
+  non-target windows is never killed; `pid` / `process` explicitly selects process-wide scope.
+  "Don't save" is chosen by AutomationId (`SecondaryButton`, `CommandButton_7`), then name
+  (`Don't save`, `Nicht speichern`, `No`, `Close without Saving`, `Discard`, `Discard Changes`,
   `Without Saving`). Windows 11 Notepad by default restores unsaved tabs and
   closes with no prompt; to get the prompt, switch Settings → "When Notepad starts" to "Start new
   session and discard unsaved changes". A killed Notepad restores its tabs on the next start.

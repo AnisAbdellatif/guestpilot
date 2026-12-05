@@ -27,13 +27,22 @@ def helper_says(monkeypatch, error):
     "error",
     [guest.HelperError("helper 503: busy", 503), guest.HelperError("helper not running", None)],
 )
-def test_uac_falls_back_to_qmp_keys_when_the_helper_is_down_or_5xx(keys, monkeypatch, error):
+@pytest.mark.parametrize("action", ["allow", "deny"])
+def test_uac_refuses_input_when_the_helper_is_down_or_5xx(keys, monkeypatch, error, action):
     helper_says(monkeypatch, error)
-    assert asyncio.run(desktop.vm_uac("vm", "allow"))["via"] == "qmp"
-    assert asyncio.run(desktop.vm_uac("vm", "deny"))["via"] == "qmp"
-    assert keys == [["left", "ret"], ["esc"]]
+    monkeypatch.setattr(qmp, "screenshot", lambda *a: pytest.fail("action must have no QMP side effects"))
+    with pytest.raises(vms.VmError, match=f"cannot safely {action} UAC.*no input sent"):
+        asyncio.run(desktop.vm_uac("vm", action))
+    assert keys == []
+
+
+@pytest.mark.parametrize("code", [None, 503])
+def test_uac_can_only_inspect_a_screenshot_without_helper(keys, monkeypatch, code):
+    helper_says(monkeypatch, guest.HelperError("unavailable", code))
     shot, note = asyncio.run(desktop.vm_uac("vm", "inspect"))
-    assert isinstance(shot, Image) and "QMP fallback" in note
+    assert isinstance(shot, Image) and shot.data == b"\x89PNG-qmp"
+    assert "screenshot only" in note and "unverified" in note
+    assert keys == []
 
 
 @pytest.mark.parametrize("code", [404, 409])
@@ -53,6 +62,22 @@ def test_uac_inspect_returns_the_screenshot_and_the_json(monkeypatch):
     shot, text = asyncio.run(desktop.vm_uac("vm", "inspect", timeout=4))
     assert shot.data == png and text == '{"program":"cmd"}'
     assert seen == {"path": "/uac", "body": {"action": "inspect", "timeout_ms": 4000}}
+
+
+@pytest.mark.parametrize("action", ["allow", "deny"])
+def test_uac_helper_actions_preserve_reply_without_qmp(keys, monkeypatch, action):
+    calls = []
+    reply = {"ok": True, "action": action}
+
+    def call(vm, method, path, body=None, query=None, timeout=60):
+        calls.append((method, path, body, timeout))
+        return {"session": "uac"} if path == "/info" else reply
+
+    monkeypatch.setattr(guest, "call", call)
+    monkeypatch.setattr(qmp, "screenshot", lambda *a: pytest.fail("helper actions must not use QMP"))
+    assert asyncio.run(desktop.vm_uac("vm", action, timeout=4)) is reply
+    assert calls == [("GET", "/info", None, 3), ("POST", "/uac", {"action": action, "timeout_ms": 4000}, 34)]
+    assert keys == []
 
 
 def test_run_user_passes_as_on_the_wire(monkeypatch):
@@ -105,8 +130,9 @@ def test_uac_probes_the_helper_briefly_before_the_long_wait(keys, monkeypatch):
         raise AssertionError("/uac must not be tried with a dead helper")
 
     monkeypatch.setattr(guest, "call", call)
-    assert asyncio.run(desktop.vm_uac("vm", "deny"))["via"] == "qmp"
-    assert calls == [("/info", 3)] and keys == [["esc"]]
+    with pytest.raises(vms.VmError, match="cannot safely deny"):
+        asyncio.run(desktop.vm_uac("vm", "deny"))
+    assert calls == [("/info", 3)] and keys == []
 
 
 @pytest.mark.parametrize(

@@ -53,29 +53,46 @@ fn alive(hwnds: &[i64]) -> Vec<WindowInfo> {
         .collect()
 }
 
-/// Every prompt now showing: inside the original windows, or as new windows of the same programs.
+/// Only a selected window's own tree establishes a prompt's target.
 fn prompts(
-    ui: &Ui,
     now: &[WindowInfo],
-    initial: &[i64],
-    pids: &BTreeSet<u32>,
+    selected: &[i64],
+    mut tree: impl FnMut(i64) -> Option<Value>,
 ) -> Vec<(i64, Dialog)> {
     let mut out = Vec::new();
-    for w in now.iter().filter(|w| pids.contains(&w.pid)) {
-        // shortcut: the tree is cut at 600 nodes, so a prompt deep in a huge UI can be missed
-        let Some(tree) = uia::tree(ui, Some(w.hwnd), 12, 600)
-            .ok()
-            .and_then(|n| serde_json::to_value(n).ok())
-        else {
-            continue;
-        };
-        if initial.contains(&w.hwnd) {
+    for w in now.iter().filter(|w| selected.contains(&w.hwnd)) {
+        if let Some(tree) = tree(w.hwnd) {
             out.extend(closebtn::inside(&tree).into_iter().map(|d| (w.hwnd, d)));
-        } else {
-            out.extend(closebtn::whole(&tree).map(|d| (w.hwnd, d)));
         }
     }
     out
+}
+
+fn ambiguous(now: &[WindowInfo], snapshot: &[WindowInfo]) -> Vec<i64> {
+    // desktop-kit exposes no owner/transient-parent relation: neither PID nor novelty proves ownership.
+    now.iter()
+        .filter(|w| !snapshot.iter().any(|old| old.hwnd == w.hwnd))
+        .map(|w| w.hwnd)
+        .collect()
+}
+
+fn kill_targets(
+    now: &[WindowInfo],
+    selected: &[i64],
+    handle_only: bool,
+    kill: bool,
+    left_open: bool,
+) -> BTreeSet<u32> {
+    now.iter()
+        .filter(|w| kill && !left_open && selected.contains(&w.hwnd))
+        .filter(|w| {
+            !handle_only
+                || !now
+                    .iter()
+                    .any(|other| other.pid == w.pid && !selected.contains(&other.hwnd))
+        })
+        .map(|w| w.pid)
+        .collect()
 }
 
 fn click(ui: &Ui, hwnd: i64, d: &Dialog) -> Option<String> {
@@ -116,15 +133,16 @@ fn allow_kill(pid: u32, chain: &[u32], owner_check: Option<(Option<u32>, Option<
 pub fn close(r: CloseReq) -> Res<Value> {
     let sel = check::close_selector(r.hwnd, r.pid, r.process.as_deref())?;
     let timeout = check::close_timeout(r.timeout_ms)?;
-    let targets: Vec<WindowInfo> = window::list()
-        .into_iter()
+    let snapshot = window::list();
+    let targets: Vec<&WindowInfo> = snapshot
+        .iter()
         .filter(|w| sel.matches(w.hwnd, w.pid, &w.process))
         .collect();
     if targets.is_empty() {
         return Err(ApiErr::msg(404, "no matching window"));
     }
     let initial: Vec<i64> = targets.iter().map(|w| w.hwnd).collect();
-    let pids: BTreeSet<u32> = targets.iter().map(|w| w.pid).collect();
+    let mut unverified = BTreeSet::new();
     for w in &targets {
         let _ = window::act(w.hwnd, Action::Close);
     }
@@ -135,17 +153,20 @@ pub fn close(r: CloseReq) -> Res<Value> {
     loop {
         std::thread::sleep(POLL);
         let now = window::list();
-        let open = now.iter().any(|w| initial.contains(&w.hwnd));
-        let ours = now
-            .iter()
-            .any(|w| pids.contains(&w.pid) && !initial.contains(&w.hwnd));
-        if !open && !ours {
+        unverified.extend(ambiguous(&now, &snapshot));
+        if !unverified.is_empty() {
+            left_open = true;
             break;
         }
-        let found = prompts(&ui, &now, &initial, &pids);
-        if !open && found.is_empty() {
+        if !now.iter().any(|w| initial.contains(&w.hwnd)) {
             break;
         }
+        let found = prompts(&now, &initial, |hwnd| {
+            // shortcut: prompts beyond 600 nodes can be missed; raise the cap for larger UIs.
+            uia::tree(&ui, Some(hwnd), 12, 600)
+                .ok()
+                .and_then(|n| serde_json::to_value(n).ok())
+        });
         for (hwnd, d) in found {
             let i = match seen
                 .iter()
@@ -179,19 +200,29 @@ pub fn close(r: CloseReq) -> Res<Value> {
             break;
         }
     }
+    let now = window::list();
+    unverified.extend(ambiguous(&now, &snapshot));
+    left_open |= !unverified.is_empty();
     let hwnds: Vec<i64> = {
         let mut v = initial.clone();
         v.extend(seen.iter().map(|s| s.hwnd));
+        v.extend(unverified);
         v
     };
     let mut killed = Vec::new();
-    let mut still = alive(&hwnds);
+    let mut still: Vec<WindowInfo> = now
+        .iter()
+        .filter(|w| hwnds.contains(&w.hwnd))
+        .cloned()
+        .collect();
     if r.kill && !left_open {
-        let victims: BTreeSet<u32> = still
-            .iter()
-            .filter(|w| initial.contains(&w.hwnd))
-            .map(|w| w.pid)
-            .collect();
+        let victims = kill_targets(
+            &now,
+            &initial,
+            matches!(sel, check::Sel::Hwnd(_)),
+            r.kill,
+            left_open,
+        );
         if !victims.is_empty() {
             let rows: Vec<(u32, u32)> = process::list()?.iter().map(|p| (p.pid, p.ppid)).collect();
             let chain = ps::ancestry(&rows, std::process::id());
@@ -228,6 +259,90 @@ pub fn close(r: CloseReq) -> Res<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window(hwnd: i64, pid: u32) -> WindowInfo {
+        WindowInfo {
+            hwnd,
+            pid,
+            title: format!("window {hwnd}"),
+            class: String::new(),
+            process: "editor".into(),
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            focused: false,
+            minimized: false,
+            maximized: false,
+        }
+    }
+
+    #[test]
+    fn close_never_searches_same_pid_sibling_or_its_preexisting_dialog() {
+        let snapshot = vec![window(1, 777), window(2, 777), window(3, 777)];
+        let mut searched = Vec::new();
+        let found = prompts(&snapshot, &[1], |hwnd| {
+            searched.push(hwnd);
+            Some(json!({"role": "Window", "children": []}))
+        });
+        assert_eq!(searched, [1]);
+        assert!(found.is_empty());
+        assert!(ambiguous(&snapshot, &snapshot).is_empty());
+        assert!(kill_targets(&snapshot, &[1], true, true, false).is_empty());
+        assert_eq!(
+            kill_targets(&snapshot, &[1, 2, 3], false, true, false),
+            BTreeSet::from([777])
+        );
+    }
+
+    #[test]
+    fn close_keeps_verified_in_target_save_dialog() {
+        let now = [window(1, 777)];
+        let found = prompts(&now, &[1], |_| {
+            Some(
+                serde_json::from_str(include_str!("../tests/fixtures/notepad_save_dialog.json"))
+                    .unwrap(),
+            )
+        });
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, 1);
+        assert_eq!(closebtn::pick_discard(&found[0].1.buttons), Some(1));
+    }
+
+    #[test]
+    fn close_new_prompt_is_ambiguous_regardless_of_pid_and_blocks_kill() {
+        let snapshot = [window(1, 777), window(2, 777)];
+        for pid in [777, 999] {
+            let now = [window(1, 777), window(2, 777), window(3, pid)];
+            let unknown = ambiguous(&now, &snapshot);
+            assert_eq!(unknown, [3]);
+            let mut searched = Vec::new();
+            prompts(&now, &[1], |hwnd| {
+                searched.push(hwnd);
+                None
+            });
+            assert_eq!(searched, [1]);
+            assert!(kill_targets(&now, &[1], true, true, !unknown.is_empty()).is_empty());
+            assert!(kill_targets(&now, &[1, 2], false, true, !unknown.is_empty()).is_empty());
+        }
+    }
+
+    #[test]
+    fn close_kill_preserves_handle_scope_but_allows_explicit_process_scope() {
+        let now = [window(1, 777), window(2, 888)];
+        assert_eq!(
+            kill_targets(&now, &[1], true, true, false),
+            BTreeSet::from([777])
+        );
+        assert!(kill_targets(&now, &[1], true, false, false).is_empty());
+        assert!(kill_targets(&now, &[1], true, true, true).is_empty());
+        let siblings = [window(1, 777), window(2, 777)];
+        assert!(kill_targets(&siblings, &[1], true, true, false).is_empty());
+        assert_eq!(
+            kill_targets(&siblings, &[1, 2], false, true, false),
+            BTreeSet::from([777])
+        );
+    }
 
     #[test]
     fn allow_kill_enforces_guard_and_optional_owner() {

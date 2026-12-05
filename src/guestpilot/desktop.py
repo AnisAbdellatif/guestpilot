@@ -112,9 +112,6 @@ async def vm_info(vm: str) -> dict:
     return await _call(vm, "GET", "/info")
 
 
-_UAC_KEYS = {"allow": ["left", "ret"], "deny": ["esc"]}  # "No" has the initial focus, "Yes" sits to its left
-
-
 async def vm_uac(vm: str, action: str = "inspect", timeout: int = 10) -> list | dict:
     """Windows only. Answers a UAC consent prompt (the secure desktop that screenshots and ordinary windows
     can't reach). Waits up to `timeout` seconds for one. inspect: the dialog's program, publisher,
@@ -122,8 +119,9 @@ async def vm_uac(vm: str, action: str = "inspect", timeout: int = 10) -> list | 
     allow / deny: clicks Yes / No and waits for the desktop to come back. Credential prompts (a
     non-admin user) can only be denied; allow is refused. To test the flow, start an elevation as the user, e.g.
     vm_run_user(["powershell.exe", "-Command", "Start-Process cmd.exe -Verb RunAs"], wait=False),
-    then vm_wait(for_="uac"). Without the helper (or when /info errors with 5xx) it falls back to
-    QMP keys / screenshot and says so; for admin programs without any prompt use as_="admin"."""
+    then vm_wait(for_="uac"). Without the helper (or when /info errors with 5xx), inspect can
+    return only a QMP screenshot; allow and deny fail without sending input. For admin programs
+    without any prompt use as_="admin"."""
     vm_id = (await asyncio.to_thread(vms.find, vm)).id
     try:
         # a stopped helper drops packets (Windows firewall), so /uac alone would hang for timeout+30 s
@@ -139,13 +137,12 @@ async def vm_uac(vm: str, action: str = "inspect", timeout: int = 10) -> list | 
 
 
 async def _uac_via_qmp(vm_id: str, action: str, why: Exception) -> list | dict:
-    note = f"helper unavailable ({why}); used the QMP fallback"
     if action == "inspect":
+        note = f"helper unavailable ({why}); QMP screenshot only, prompt identity is unverified"
         return [Image(data=await asyncio.to_thread(qmp.screenshot, vm_id), format="png"), note]
-    if action not in _UAC_KEYS:
+    if action not in {"allow", "deny"}:
         raise vms.VmError(f"unknown action {action!r}: inspect, allow or deny")
-    await asyncio.to_thread(qmp.send_keys, vm_id, _UAC_KEYS[action])
-    return {"ok": True, "via": "qmp", "note": note}
+    raise vms.VmError(f"helper unavailable ({why}); cannot safely {action} UAC without the helper; no input sent")
 
 
 TOOLS = [vm_run_user, vm_windows, vm_window, vm_ui_tree, vm_ui_act, vm_wait, vm_info, vm_uac]
