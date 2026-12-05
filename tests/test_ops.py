@@ -1,5 +1,10 @@
 import asyncio
 import base64
+import json
+import shutil
+import subprocess
+import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -320,55 +325,324 @@ def test_ps_builds_its_query_and_close_converts_seconds(monkeypatch):
     assert calls[3][2] == {"argv": ["a.exe"], "as": "user", "show": False}
 
 
-def test_reboot_powers_off_then_starts_from_the_host(monkeypatch):
-    Clock(monkeypatch)
-    calls, states = [], ["started", "started", "stopped"]
-    monkeypatch.setattr(guest, "is_windows", lambda vm: False)
-    monkeypatch.setattr(vms, "execute", lambda vm, argv, timeout=60: calls.append(("exec", argv[-1])))
-    monkeypatch.setattr(vms, "find", lambda vm: type("V", (), {"id": "vm-id", "status": states.pop(0)})())
-    monkeypatch.setattr(vms, "start", lambda vm: calls.append(("start",)))
-    monkeypatch.setattr(vms, "stop", lambda vm, m: calls.append(("stop", m)))
+def reboot_world(monkeypatch, states=("started", "stopped"), windows=False, apple=False):
+    clock = Clock(monkeypatch)
+    calls, budgets = [], []
+    machine = vms.Vm("uuid", "vm", states[0], "apple" if apple else "qemu", "host")
+    states = list(states)
+
+    def execute(vm, argv, timeout):
+        assert vm is machine
+        calls.append(("exec", argv))
+        budgets.append(timeout)
+        return vms.ExecResult(0, "Windows" if windows else "Linux", "", False)
+
+    def listing():
+        status = states.pop(0) if len(states) > 1 else states[0]
+        return [vms.Vm(machine.id, machine.name, status, machine.backend, machine.host)]
+
+    backend = SimpleNamespace(
+        execute=execute, list_vms=listing,
+        start=lambda vm: calls.append(("start", vm.id)),
+        stop=lambda vm, method: calls.append(("stop", method, clock.t)),
+    )
+    lookups = []
+
+    def find(vm):
+        lookups.append(vm)
+        return machine
+
+    monkeypatch.setattr(vms, "find", find)
+    monkeypatch.setattr(vms, "backend_of", lambda vm: backend)
 
     async def ready(vm, timeout=180):
+        assert vm == "uuid@host"
+        calls.append(("ready", timeout))
         return {"ready": True}
 
     monkeypatch.setattr(ops, "vm_ready", ready)
+    return SimpleNamespace(clock=clock, calls=calls, budgets=budgets, backend=backend, lookups=lookups)
+
+
+def test_reboot_powers_off_then_starts_from_the_host(monkeypatch):
+    w = reboot_world(monkeypatch, states=("started", "started", "stopped"))
     r = asyncio.run(ops.vm_reboot("vm"))
     assert r == {"ready": True, "forced_off": False}
-    assert "poweroff" in calls[0][1] and calls[1:] == [("start",)]
+    assert "poweroff" in w.calls[1][1][-1]
+    assert w.calls[2:] == [("start", "uuid"), ("ready", 296)]
+    assert w.lookups == ["vm"]
 
 
 def test_reboot_forces_off_a_guest_that_hangs(monkeypatch):
-    Clock(monkeypatch)
-    calls = []
-    monkeypatch.setattr(guest, "is_windows", lambda vm: True)
-    monkeypatch.setattr(vms, "execute", lambda vm, argv, timeout=60: calls.append(argv[0]))
-    monkeypatch.setattr(vms, "find", lambda vm: type("V", (), {"id": "vm-id", "status": "stopped" if ("stop", "force") in calls else "started"})())
-    monkeypatch.setattr(vms, "start", lambda vm: calls.append("start"))
-    monkeypatch.setattr(vms, "stop", lambda vm, m: calls.append(("stop", m)))
-
-    async def ready(vm, timeout=180):
-        return {"ready": True}
-
-    monkeypatch.setattr(ops, "vm_ready", ready)
+    w = reboot_world(monkeypatch, states=("started",), windows=True)
+    w.backend.list_vms = lambda: [vms.Vm("uuid", "vm", "stopped" if any(c[0] == "stop" for c in w.calls) else "started", "qemu", "host")]
     r = asyncio.run(ops.vm_reboot("vm"))
-    assert r["forced_off"] and calls == ["shutdown.exe", ("stop", "force"), "start"]
+    assert r == {"ready": True, "forced_off": True}
+    assert w.calls[1][1] == ["shutdown.exe", "/s", "/t", "0"]
+    assert [(c[1], c[2]) for c in w.calls if c[0] == "stop"] == [("force", 120)]
 
 
 def test_reboot_ignores_the_agent_dropping_during_shutdown(monkeypatch):
-    Clock(monkeypatch)
-    calls = []
-    monkeypatch.setattr(guest, "is_windows", lambda vm: True)
+    w = reboot_world(monkeypatch, states=("stopped",))
+    probe = w.backend.execute
 
-    def execute(vm, argv, timeout=60):
-        raise utm.UtmError("The virtual machine is not running.")
+    def execute(vm, argv, timeout):
+        if argv[0] == "cmd.exe":
+            return probe(vm, argv, timeout)
+        raise vms.VmError("The virtual machine is not running.")
 
-    monkeypatch.setattr(vms, "execute", execute)
-    monkeypatch.setattr(vms, "find", lambda vm: type("V", (), {"id": "vm-id", "status": "stopped"})())
-    monkeypatch.setattr(vms, "start", lambda vm: calls.append("start"))
+    w.backend.execute = execute
+    assert asyncio.run(ops.vm_reboot("vm"))["ready"]
+    assert ("start", "uuid") in w.calls
 
-    async def ready(vm, timeout=180):
-        return {"ready": True}
 
-    monkeypatch.setattr(ops, "vm_ready", ready)
-    assert asyncio.run(ops.vm_reboot("vm"))["ready"] and calls == ["start"]
+@pytest.mark.parametrize("timeout", [0, -1, True, "3", float("nan"), float("inf")])
+def test_reboot_rejects_bad_budgets_before_lookup(monkeypatch, timeout):
+    w = reboot_world(monkeypatch)
+    with pytest.raises(vms.VmError, match="finite positive"):
+        asyncio.run(ops.vm_reboot("vm", timeout))
+    assert w.lookups == [] and w.calls == []
+
+
+def test_reboot_deadline_before_force_does_not_force_or_start(monkeypatch):
+    w = reboot_world(monkeypatch, states=("started",))
+    r = asyncio.run(ops.vm_reboot("vm", 5.5))
+    assert not r["ready"] and not r["force_requested"] and not r["forced_off"]
+    assert r["state"] == "started" and r["phase"] == "waiting for stop"
+    assert w.clock.t == 5.5 and w.clock.sleeps[-1] == 1.5
+    assert not any(c[0] in ("stop", "start") for c in w.calls)
+
+
+def test_reboot_guest_never_stops_after_force(monkeypatch):
+    w = reboot_world(monkeypatch, states=("started",))
+    r = asyncio.run(ops.vm_reboot("vm", 125))
+    assert not r["ready"] and r["forced_off"] and r["force_requested"]
+    assert w.clock.t == 125 and r["state"] == "started"
+    assert [c for c in w.calls if c[0] == "stop"] == [("stop", "force", 120)]
+    assert not any(c[0] == "start" for c in w.calls)
+
+
+def test_reboot_confirmed_stop_passes_only_fractional_remaining_budget(monkeypatch):
+    w = reboot_world(monkeypatch, states=("stopped",))
+    listing = w.backend.list_vms
+
+    def slow_listing():
+        w.clock.t += 4.75
+        return listing()
+
+    w.backend.list_vms = slow_listing
+    assert asyncio.run(ops.vm_reboot("vm", 5))["ready"]
+    assert w.calls[-1] == ("ready", 0.25)
+    assert w.budgets == [5, 5]
+
+
+def test_reboot_stop_observed_after_expiry_does_not_start(monkeypatch):
+    w = reboot_world(monkeypatch, states=("stopped",))
+    listing = w.backend.list_vms
+
+    def slow_listing():
+        w.clock.t = 5
+        return listing()
+
+    w.backend.list_vms = slow_listing
+    r = asyncio.run(ops.vm_reboot("vm", 5))
+    assert not r["ready"] and r["phase"] == "waiting for stop"
+    assert not any(c[0] == "start" for c in w.calls)
+
+
+def test_reboot_slow_probe_never_submits_shutdown(monkeypatch):
+    w = reboot_world(monkeypatch)
+    probe = w.backend.execute
+
+    def slow_probe(vm, argv, timeout):
+        w.clock.t = 4
+        return probe(vm, argv, timeout)
+
+    w.backend.execute = slow_probe
+    r = asyncio.run(ops.vm_reboot("vm", 4))
+    assert not r["ready"] and r["phase"] == "OS detection"
+    assert len(w.calls) == 1 and w.calls[0][1][0] == "cmd.exe"
+    assert r["requests"] == {}
+
+
+def test_reboot_force_threshold_starts_after_shutdown_submission(monkeypatch):
+    w = reboot_world(monkeypatch, states=("started",))
+    execute = w.backend.execute
+
+    def slow_probe(vm, argv, timeout):
+        if argv[0] == "cmd.exe":
+            w.clock.t += 10
+        return execute(vm, argv, timeout)
+
+    w.backend.execute = slow_probe
+    r = asyncio.run(ops.vm_reboot("vm", 125))
+    assert not r["force_requested"] and not any(c[0] == "stop" for c in w.calls)
+
+
+@pytest.mark.parametrize("phase", ["shutdown", "force-off", "start"])
+def test_reboot_slow_dispatch_is_not_retried_or_claimed_acknowledged(monkeypatch, phase):
+    w = reboot_world(monkeypatch, states=("stopped",) if phase == "start" else ("started",), apple=phase == "shutdown")
+    limit = 125 if phase == "force-off" else 3
+    requests = []
+
+    def slow(*args):
+        requests.append(args)
+        w.clock.t = limit
+
+    if phase == "start":
+        w.backend.start = slow
+    else:
+        w.backend.stop = slow
+    r = asyncio.run(ops.vm_reboot("vm", limit))
+    assert not r["ready"] and r["phase"] == phase
+    # The fake completed, but the caller has no timely acknowledgement to rely on.
+    assert r["command_status"] == "in_flight_outcome_unknown"
+    assert len(requests) == 1 and not r["forced_off"]
+    assert r["requests"][phase] == "in_flight_outcome_unknown"
+    assert r["force_requested"] == (phase == "force-off")
+
+
+def test_reboot_deadline_between_lookup_and_dispatch_never_submits(monkeypatch):
+    w = reboot_world(monkeypatch, apple=True)
+    backend_of = vms.backend_of
+
+    def delayed_backend(vm):
+        w.clock.t = 1
+        return backend_of(vm)
+
+    monkeypatch.setattr(vms, "backend_of", delayed_backend)
+    r = asyncio.run(ops.vm_reboot("vm", 1))
+    assert r["command_status"] == "not_submitted" and not w.calls
+
+
+def test_reboot_hung_lookup_cannot_later_dispatch(monkeypatch):
+    # Use a separate event loop: asyncio.run waits for abandoned threads on shutdown.
+    w = reboot_world(monkeypatch)
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    machine = vms.Vm("uuid", "vm", "started", "apple", "host")
+
+    def find(vm):
+        entered.set()
+        release.wait(2)
+        finished.set()
+        return machine
+
+    monkeypatch.setattr(vms, "find", find)
+    loop = asyncio.new_event_loop()
+    try:
+        r = loop.run_until_complete(ops.vm_reboot("vm", 0.03))
+        assert entered.is_set() and not r["ready"] and r["phase"] == "lookup"
+        release.set()
+        assert finished.wait(1)
+        assert w.calls == []
+    finally:
+        release.set()
+        loop.run_until_complete(loop.shutdown_default_executor())
+        loop.close()
+
+
+def test_reboot_queued_dispatch_checks_budget_inside_worker(monkeypatch):
+    w = reboot_world(monkeypatch, apple=True)
+    to_thread = asyncio.to_thread
+    queued = 0
+
+    async def delayed(fn, *args):
+        nonlocal queued
+        queued += 1
+        if queued == 2:
+            w.clock.t = 1
+        return await to_thread(fn, *args)
+
+    monkeypatch.setattr(ops.asyncio, "to_thread", delayed)
+    r = asyncio.run(ops.vm_reboot("vm", 1))
+    assert r["command_status"] == "not_submitted" and not w.calls
+
+
+def test_reboot_hung_shutdown_reports_unknown_and_never_retries(monkeypatch):
+    w = reboot_world(monkeypatch, apple=True)
+    release, finished = threading.Event(), threading.Event()
+    requests = []
+
+    def stop(vm, method):
+        requests.append((vm.id, method))
+        release.wait(2)
+        finished.set()
+
+    w.backend.stop = stop
+    loop = asyncio.new_event_loop()
+    try:
+        r = loop.run_until_complete(ops.vm_reboot("vm", 0.05))
+        assert not finished.is_set() and not r["ready"]
+        assert r["command_status"] == "in_flight_outcome_unknown"
+        assert r["requests"] == {"shutdown": "in_flight_outcome_unknown"}
+        release.set()
+        assert finished.wait(1)
+        assert requests == [("uuid", "request")] and w.calls == []
+        assert r["requests"] == {"shutdown": "in_flight_outcome_unknown"}
+    finally:
+        release.set()
+        loop.run_until_complete(loop.shutdown_default_executor())
+        loop.close()
+
+
+def test_reboot_bounds_readiness_even_if_it_ignores_budget(monkeypatch):
+    w = reboot_world(monkeypatch, states=("stopped",))
+
+    async def stuck(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(ops, "vm_ready", stuck)
+    r = asyncio.run(ops.vm_reboot("vm", 0.03))
+    assert not r["ready"] and r["phase"] == "readiness"
+    assert ("start", "uuid") in w.calls
+
+
+def test_events_filter_stream_before_count_without_prefilter_cap():
+    s = ops._events_script("System", None, None, 60, "needle", 2)
+    assert s.index("Get-WinEvent") < s.index("Where-Object") < s.index("Select-Object -First 2")
+    assert "-MaxEvents" not in s and "5000" not in s and "$e =" not in s
+    assert "OrdinalIgnoreCase" in s and "ConvertTo-Json -InputObject $r" in s
+    plain = ops._events_script("System", None, None, 60, None, 2)
+    assert "-MaxEvents $n" in plain
+
+
+def test_events_timeout_is_an_error_not_an_empty_list(guest_vm):
+    guest_vm["result"] = vms.ExecResult(0, "[]", "", True)
+    with pytest.raises(vms.VmError, match="timed out"):
+        asyncio.run(ops.vm_events("vm"))
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="PowerShell is not installed")
+@pytest.mark.parametrize("mode,contains,count,ids", [
+    ("late", "NEEDLE[.]", 1, [5001]),
+    ("late", "absent", 1, []),
+    ("many", "needle[.]", 2, [1, 2]),
+    ("none", "needle", 2, []),
+    ("many", None, 1, [1]),
+    ("error", "needle", 2, None),
+])
+def test_events_generated_pipeline_in_powershell(mode, contains, count, ids):
+    fixture = r"""
+function Get-WinEvent {
+    [CmdletBinding()] param($FilterHashtable, [int]$MaxEvents = 6000)
+    if ($mode -eq 'none') {
+        $PSCmdlet.ThrowTerminatingError([Management.Automation.ErrorRecord]::new(
+            [Exception]::new('no events'), 'NoMatchingEventsFound',
+            [Management.Automation.ErrorCategory]::ObjectNotFound, $null))
+    }
+    if ($mode -eq 'error') { throw 'native failure' }
+    for ($i = 1; $i -le [Math]::Min(6000, $MaxEvents); $i++) {
+        [pscustomobject]@{ TimeCreated = [DateTime]::UtcNow; LevelDisplayName = 'Info';
+            ProviderName = 'stub'; Id = $i;
+            Message = $(if ($mode -eq 'many' -or $i -eq 5001) { 'needle[.]' } else { 'other' }) }
+    }
+}
+"""
+    script = f"$mode = '{mode}'\n" + fixture + ops._events_script("System", "stub", "info", 60, contains, count)
+    r = subprocess.run([shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=30)
+    if ids is None:
+        assert r.returncode != 0 and "native failure" in r.stderr
+    else:
+        assert r.returncode == 0, r.stderr
+        parsed = json.loads(r.stdout)
+        assert isinstance(parsed, list) and [e["id"] for e in parsed] == ids

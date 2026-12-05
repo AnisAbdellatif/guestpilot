@@ -306,6 +306,12 @@ def test_forget_and_lifecycle_clear_resolved_vm_id(monkeypatch):
     monkeypatch.setattr(guest, "is_windows", lambda vm: False)
     monkeypatch.setattr(vms, "execute", lambda vm, argv, timeout=60: utm.ExecResult(0, "", "", False))
     monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("uuid-1", "my-vm", "stopped", "qemu"))
+    backend = type("Backend", (), {
+        "execute": staticmethod(lambda vm, argv, timeout=60: utm.ExecResult(0, "", "", False)),
+        "start": staticmethod(lambda vm: None),
+        "list_vms": staticmethod(lambda: [utm.Vm("uuid-1", "my-vm", "stopped", "qemu")]),
+    })()
+    monkeypatch.setattr(vms, "backend_of", lambda vm: backend)
     monkeypatch.setattr(vms, "start", lambda vm: None)
 
     async def ready(vm, timeout=300):
