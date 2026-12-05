@@ -3,18 +3,21 @@
 # (Tiny11) install with the QEMU guest agent, so guestpilot's libvirt backend and the Windows helper have a real guest.
 #   scripts/deskbox-win.sh create     boot the installer unattended, wait for the guest agent and the ready marker
 #   scripts/deskbox-win.sh helper     install the guestpilot Windows helper (needs src/guestpilot/bin/guestpilot-agent-x64.exe, or a release)
+#   scripts/deskbox-win.sh tools [optimize.ps1|devtools.ps1]   optimize the guest (services, registry, Defender excludes) and install the dev toolchain + newest PowerShell
+#   scripts/deskbox-win.sh snapshot   save a "provisioned" restore point (disk clone); revert restores it
 #   scripts/deskbox-win.sh status     VM state, guest agent, setup log tail
-#   scripts/deskbox-win.sh destroy    remove the guest, its disk and the unattend CD (keeps the cached virtio download)
+#   scripts/deskbox-win.sh destroy    remove the guest, its disk, the restore point and the unattend USB disk (keeps the cached virtio download)
+# From another machine: LIBVIRT_DEFAULT_URI=qemu+ssh://ts-homeserver/system scripts/deskbox-win.sh helper|tools|snapshot|revert|status
 # Env: DESKBOX_WIN_ISO  Windows ISO volume name in pool boot-scratch (tiny11-20261127-001354-x64.iso)
 #      DESKBOX_WIN_NAME (deskbox-win), _RAM_MB (6144), _CPUS (4), _DISK_GB (80), _USER (dev)
-# Needs virsh, virt-install, xorriso, curl, python3, openssl, KVM, and your user in the libvirt group.
+# Needs virsh, virt-install, mkfs.vfat, uv, curl, python3, openssl, KVM, and your user in the libvirt group.
 set -euo pipefail
 NAME=${DESKBOX_WIN_NAME:-deskbox-win}
 RAM=${DESKBOX_WIN_RAM_MB:-6144}; CPUS=${DESKBOX_WIN_CPUS:-4}; DISK=${DESKBOX_WIN_DISK_GB:-80}
 WINUSER=${DESKBOX_WIN_USER:-dev}
 ISO_VOL=${DESKBOX_WIN_ISO:-tiny11-20261127-001354-x64.iso}
 ISO_POOL=boot-scratch
-UNATTEND_VOL=$NAME-unattend.iso
+UNATTEND_VOL=$NAME-unattend.img
 TOOLS_URL=https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/virtio-win-guest-tools.exe
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=$HOME/vm/$NAME
@@ -41,8 +44,9 @@ destroy() {
   virsh destroy "$NAME" 2>/dev/null || true
   virsh undefine "$NAME" --snapshots-metadata --nvram --tpm 2>/dev/null || virsh undefine "$NAME" --snapshots-metadata --nvram 2>/dev/null || true
   virsh vol-delete "$NAME.qcow2" --pool default 2>/dev/null || true
+  virsh vol-delete "$NAME-provisioned.qcow2" --pool default 2>/dev/null || true
   virsh vol-delete "$UNATTEND_VOL" --pool "$ISO_POOL" 2>/dev/null || true
-  rm -rf "$WORK/unattend" "$WORK/password" "$WORK/unattend.iso"
+  rm -rf "$WORK/unattend" "$WORK/password" "$WORK/unattend.img"
 }
 
 create() {
@@ -59,16 +63,25 @@ create() {
   sed -e "s|@NAME@|$(echo "$NAME" | tr a-z A-Z)|" -e "s|@USER@|$WINUSER|" -e "s|@PASSWORD@|$PW|" "$HERE/windows/autounattend.xml" >"$WORK/unattend/autounattend.xml"
   cp "$HERE/windows/firstlogon.ps1" "$WORK/virtio-win-guest-tools.exe" "$WORK/unattend/"
   : >"$WORK/unattend/deskbox-unattend.marker"
-  xorriso -as mkisofs -quiet -J -R -V UNATTEND -o "$WORK/unattend.iso" "$WORK/unattend"
-  virsh vol-create-as "$ISO_POOL" "$UNATTEND_VOL" "$(stat -c %s "$WORK/unattend.iso")" --format raw >/dev/null
-  virsh vol-upload "$UNATTEND_VOL" "$WORK/unattend.iso" --pool "$ISO_POOL"
-  rm -f "$WORK/unattend/autounattend.xml"  # holds the password; the CD has the only other copy
+  # The Tiny11 ISO ships its own autounattend.xml and setup uses the first one it finds on a CD, so ours goes on a removable
+  # USB FAT32 disk, which setup searches before any CD. pyfatfs fills the image without root/mount.
+  truncate -s 96M "$WORK/unattend.img"; mkfs.vfat -F 32 -n UNATTEND "$WORK/unattend.img" >/dev/null
+  ( cd "$HERE/.." && uv run --no-project --with pyfatfs --with 'setuptools<81' python -W ignore -c '
+import shutil, sys
+from pyfatfs.PyFatFS import PyFatFS
+fs = PyFatFS(sys.argv[1])
+for f in sys.argv[2:]:
+    with open(f, "rb") as s, fs.openbin("/" + f.rsplit("/", 1)[1], "w") as d: shutil.copyfileobj(s, d)
+fs.close()' "$WORK/unattend.img" "$WORK"/unattend/* )
+  virsh vol-create-as "$ISO_POOL" "$UNATTEND_VOL" "$(stat -c %s "$WORK/unattend.img")" --format raw >/dev/null
+  virsh vol-upload "$UNATTEND_VOL" "$WORK/unattend.img" --pool "$ISO_POOL"
+  rm -f "$WORK/unattend/autounattend.xml"  # holds the password; the USB image has the only other copy
 
   # SATA disk + e1000e NIC: Windows setup needs no virtio drivers; the guest tools add them afterwards
   virt-install --name "$NAME" --memory "$RAM" --vcpus "$CPUS" --cpu host-passthrough --machine q35 --osinfo win11 \
     --disk pool=default,size="$DISK",format=qcow2,bus=sata \
     --disk vol="$ISO_POOL/$ISO_VOL",device=cdrom,bus=sata \
-    --disk vol="$ISO_POOL/$UNATTEND_VOL",device=cdrom,bus=sata \
+    --disk vol="$ISO_POOL/$UNATTEND_VOL",device=disk,bus=usb,format=raw,target.removable=on \
     --network network=default,model=e1000e --graphics vnc,listen=127.0.0.1 --video vga \
     --boot uefi,cdrom,hd --tpm backend.type=emulator,backend.version=2.0,model=tpm-crb \
     --channel unix,target.type=virtio,target.name=org.qemu.guest_agent.0 \
@@ -91,7 +104,77 @@ create() {
   for t in $(virsh domblklist "$NAME" --details | awk '$2=="cdrom" {print $3}'); do
     virsh change-media "$NAME" "$t" --eject --force --live --config >/dev/null 2>&1 || true
   done
-  echo "done: $NAME (user $WINUSER, password in $WORK/password); next: $0 helper"
+  # the unattend USB disk (it holds the admin password) is not needed any more
+  usb=$(virsh domblklist "$NAME" --details | awk -v v="$UNATTEND_VOL" 'index($4, v) {print $3}')
+  [ -z "$usb" ] || virsh detach-disk "$NAME" "$usb" --live --config >/dev/null
+  echo "done: $NAME (user $WINUSER, password in $WORK/password); next: $0 helper, then tools, then snapshot"
+}
+
+# pushes optimize.ps1 + devtools.ps1 into the guest and runs them elevated as the logged-in user (winget needs a user session);
+# streams the job log. Needs the helper. devtools takes 30-60 min on a slow link.
+tools() {
+  cd "$HERE/.."
+  GUESTPILOT_LIBVIRT=$LIBVIRT_DEFAULT_URI uv run python - "$NAME" "$@" <<'PY'
+import asyncio, sys
+from pathlib import Path
+from guestpilot import ops, vms
+
+vm = vms.find(sys.argv[1]).id
+dst = "C:\\ProgramData\\deskbox-win\\"
+
+async def run(script):
+    vms.transfer(vm, Path("scripts/windows") / script, dst + script, False)
+    job = await ops.vm_job_start(vm, ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", dst + script], as_="admin")
+    off = 0
+    while True:
+        r = await ops.vm_job_log(vm, job["id"], offset=off, wait=30)
+        if r["text"]:
+            print(r["text"], end="", flush=True)
+        off = r["next_offset"]
+        if not r["running"]:
+            return r.get("exit_code")
+
+async def main():
+    for script in (sys.argv[2:] or ["optimize.ps1", "devtools.ps1"]):
+        print(f"\n===== {script} =====", flush=True)
+        code = await run(script)
+        print(f"\n===== {script} exit code {code} =====", flush=True)
+        if code:
+            sys.exit(1)
+
+asyncio.run(main())
+PY
+}
+
+stop_vm() {
+  virsh shutdown "$NAME" >/dev/null 2>&1 || true
+  for _ in $(seq 60); do [ "$(virsh domstate "$NAME")" = "shut off" ] && return; sleep 2; done
+  virsh destroy "$NAME" >/dev/null
+}
+
+start_vm() {
+  virsh start "$NAME" >/dev/null
+  for _ in $(seq 60); do agent_up && return; sleep 5; done
+  echo "guest agent did not come back" >&2; exit 1
+}
+
+# "provisioned" restore point: a clone of the disk (libvirt cannot take internal snapshots of this UEFI + TPM guest: its
+# NVRAM is raw, and external ones cannot be reverted by libvirt). The NVRAM and TPM state stay in place, they do not change.
+snapshot() {
+  stop_vm
+  virsh vol-delete "$NAME-provisioned.qcow2" --pool default 2>/dev/null || true
+  virsh vol-clone "$NAME.qcow2" "$NAME-provisioned.qcow2" --pool default >/dev/null
+  start_vm
+  echo "restore point saved; revert with: $0 revert"
+}
+
+revert() {
+  virsh vol-info "$NAME-provisioned.qcow2" --pool default >/dev/null || { echo "no restore point; run snapshot first" >&2; exit 1; }
+  stop_vm
+  virsh vol-delete "$NAME.qcow2" --pool default
+  virsh vol-clone "$NAME-provisioned.qcow2" "$NAME.qcow2" --pool default >/dev/null
+  start_vm
+  echo "reverted to the restore point"
 }
 
 helper() {
@@ -111,7 +194,10 @@ status() {
 case "${1:-}" in
   create) create ;;
   helper) helper ;;
+  tools) shift; tools "$@" ;;
+  snapshot) snapshot ;;
+  revert) revert ;;
   status) status ;;
   destroy) destroy ;;
-  *) echo "usage: $0 create|helper|status|destroy" >&2; exit 2 ;;
+  *) echo "usage: $0 create|helper|tools|snapshot|revert|status|destroy" >&2; exit 2 ;;
 esac

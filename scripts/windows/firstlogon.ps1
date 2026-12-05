@@ -31,6 +31,18 @@ Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization' NoL
 New-Item -Force 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' | Out-Null
 Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' DisableLockWorkstation 1 -Type DWord
 
+# the helper links VCRUNTIME140.dll, which Tiny11 strips from System32 (-> 0xC0000135); Windows keeps a copy under HealthAttestationClient
+if (-not (Test-Path "$env:windir\System32\vcruntime140.dll")) {
+  Copy-Item "$env:windir\System32\HealthAttestationClient\vcruntime140.dll" "$env:windir\vcruntime140.dll" -Force -ErrorAction SilentlyContinue
+}
+
+# Smart App Control in evaluation mode makes every MSI wait exactly 120 s (software restriction policy check); VS Build Tools has ~69
+$ci = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy'
+if ((Get-ItemProperty $ci -ErrorAction SilentlyContinue).VerifiedAndReputablePolicyState -ne 0) {
+  Set-ItemProperty $ci VerifiedAndReputablePolicyState 0 -Type DWord -ErrorAction SilentlyContinue
+  cmd /c 'CiTool --refresh <nul' 2>&1 | Out-Null  # CiTool ends with "Press Enter to Continue"
+}
+
 # 3. what package tooling survived the Tiny11 debloat (the host reads this from the log)
 foreach ($c in 'winget', 'choco', 'scoop', 'curl.exe', 'pwsh') {
   Write-Host ("{0}: {1}" -f $c, [bool](Get-Command $c -ErrorAction SilentlyContinue))
