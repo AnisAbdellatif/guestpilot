@@ -68,7 +68,8 @@ class LibvirtBackend:
 
     def _batch(self, lines: list[str]) -> list[object]:
         """Several agent commands in one virsh process (stdin), one reply line each, in order."""
-        out = [x for x in self._virsh(input="\n".join(lines) + "\n", timeout=600).splitlines() if x.strip()]
+        # virsh reading stdin echoes "virsh # <command>" per line (even without a tty); replies are the lines starting with '{'
+        out = [x for x in self._virsh(input="\n".join(lines) + "\n", timeout=600).splitlines() if x.startswith("{")]
         if len(out) != len(lines):
             raise VmError(f"the guest agent answered {len(out)} of {len(lines)} commands")
         return [_reply(x) for x in out]

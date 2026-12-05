@@ -309,3 +309,9 @@ def test_peer_ip_remote_asks_the_host_for_its_route(monkeypatch):
     b = libvirt.LibvirtBackend("qemu+ssh://me@ts-homeserver:2222/system")
     assert b.peer_ip(None, "192.168.122.50") == "192.168.122.1"
     assert seen == [("me@ts-homeserver", 2222, ["ip", "-4", "route", "get", "192.168.122.50"])]
+
+
+def test_batch_ignores_the_prompt_virsh_echoes_for_stdin_commands():
+    # real virsh echoes "virsh # <command>" before each reply even without a tty (seen on ts-homeserver)
+    echoed = lambda *a, input=None: "".join(f"virsh # \r<{l}\n" + agent({"n": i}) for i, l in enumerate(input.splitlines())) + "virsh # \n"
+    assert backend([echoed])._batch(["qemu-agent-command u '{}'"] * 3) == [{"n": 0}, {"n": 1}, {"n": 2}]
