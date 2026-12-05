@@ -48,7 +48,7 @@ handshake within 10 s, the body within 30 s; at most 128 connections and 64 requ
 | `GET /ps` | `?name=&user=&sample_ms=0` | `[{pid, ppid, name, cmdline, session, user, cpu_s, cpu_percent?, memory_mb, started}]`, biggest memory first, unreadable fields omitted; `name` / `user` are case-insensitive substrings; `sample_ms` (0–5000) lists twice that far apart and adds `cpu_percent` (share of all CPUs) |
 | `POST /ps/kill` | `pid, tree=false` | `{ok}`; tree kills children first (a child must not predate its parent, against pid reuse) |
 | `POST /job/start` | `argv[], as=user\|admin\|system, cwd?, show=false` | `{id, pid}`; `id` = `YYYYMMDD-HHMMSS-<4 hex>` (UTC) |
-| `GET /job` | `?id=&offset=0&max_bytes=65536` | `{id, pid, running, exit_code?, size, offset, next_offset, text, truncated}`: bytes `[offset, offset+max_bytes)` of the log, cut back to a UTF-8 boundary (max 1 MB per call); `truncated` = the log hit its cap |
+| `GET /job` | `?id=&offset=0&max_bytes=65536` | `{id, pid, running, exit_code?, size, offset, next_offset, text, truncated}`: bytes `[offset, offset+max_bytes)` of the log, cut back to a UTF-8 boundary (`max_bytes` minimum 4, else 400; max 1 MB per call); `truncated` = the log hit its cap |
 | `POST /job/stop` | `id, tree=true` | `{ok, id, running, exit_code}`; a stopped job's `exit_code` is -1 |
 | `GET /jobs` | – | newest first `[{id, pid, running, exit_code?, size, argv0}]` |
 | `POST /close` | exactly one of `hwnd`, `pid`, `process`; `discard=true, timeout_ms=5000, kill=true` | `{closed:[hwnd], dialogs:[{hwnd, title, clicked}], killed:[pid], left:[hwnd]}` |
@@ -73,7 +73,8 @@ in `src/check.rs` (unit-tested on any host):
 | `/ui/act` | element lacks the pattern | 422 |
 | `/ps` | `sample_ms` not a number in 0–5000 | 400 |
 | `/ps/kill` | pid 0 or 4, the helper, its supervisor (or, with `tree`, any ancestor of the helper) | 403 |
-| `/ps/kill`, `/job/stop` | process is gone | 404 |
+| `/ps/kill` | process is gone | 404 |
+| `/job/stop` | live PID has missing/mismatched start times, or process listing fails | 409; no kill or exit marker |
 | `/job/start` | as `/run`: empty `argv`, unknown `as`, program can't be started (400); not an admin (403); no user session (409) | 400 / 403 / 409 |
 | `/job`, `/job/stop` | id not of the form `YYYYMMDD-HHMMSS-<4 hex>` (400, checked before any file is touched); unknown job (404) | 400 / 404 |
 | `/close` | none or more than one of `hwnd` / `pid` / `process`, `timeout_ms` over 120000 | 400 |
@@ -88,10 +89,19 @@ Files under `C:\ProgramData\guestpilot\jobs` (same ACL as the token): `<id>.log`
 interleaved as they arrive, lossy UTF-8, capped at 64 MB: the pipe is still drained), `<id>.json`
 (pid, process start time, `argv[0]` only: arguments may hold secrets), `<id>.exit` (exit code,
 written once, first writer wins). `running` = no `.exit` file and the pid alive with the recorded
-start time. Files older than 7 days are deleted whenever a job starts. Jobs run as the requested
-identity in the user's session; the helper (SYSTEM) writes the log, the program never touches it.
-Known limit: the pipes belong to the `--session` child; if the supervisor restarts it, running jobs
-lose their reader and never get an `.exit` file (they show `running: false`, no `exit_code`).
+start time (unreadable start times are tolerated for status only). On each job start, completed
+job groups are deleted only when their parseable exit marker is older than 7 days and their process
+is verified gone; live, starting and uncertain jobs stay. Old startup errors without a job record
+may also be collected. Unknown files/extensions stay untouched; cleanup failure never blocks startup.
+Jobs run as the requested identity in the user's session; the helper (SYSTEM) writes the log,
+the program never touches it. Each detached `--job` runner owns the pipes and survives helper restarts.
+
+`/job/stop` is idempotent for a recorded exit code; an already-gone process is not killed. A live PID
+is killed only with two known, equal start times, otherwise 409 with no exit marker. Kill errors
+remove the synthetic -1 marker. A stop marker is written before termination and is not by itself
+proof the process is gone. The pinned desktop-kit API kills by PID, not an identity-bound handle:
+PID reuse between checking and killing remains possible, and start times have one-second precision.
+Log reads require `max_bytes >= 4` so a complete Unicode scalar fits; the default is 65536, capped at 1 MB.
 
 ### Close
 

@@ -70,7 +70,12 @@ pub fn status(exit: Option<i32>, alive: bool) -> (bool, Option<i32>) {
     }
 }
 
-/// The pid we recorded is still our process: same start time (an unreadable time matches).
+/// Kill authorization requires two known, equal start times, unlike best-effort status.
+pub fn verified_process(recorded: Option<u64>, now: Option<u64>) -> bool {
+    matches!((recorded, now), (Some(a), Some(b)) if a == b)
+}
+
+/// Non-destructive status: an unreadable start time may still be our process.
 pub fn same_process(recorded: Option<u64>, now: Option<u64>) -> bool {
     match (recorded, now) {
         (Some(a), Some(b)) => a == b,
@@ -119,6 +124,36 @@ mod tests {
         assert_eq!(consume(&s[..2], true), 2);
         assert_eq!(consume(b"", false), 0);
         assert_eq!(consume(&[0xff, 0xfe], false), 2);
+    }
+
+    #[test]
+    fn four_byte_chunks_advance_across_unicode() {
+        let bytes = "aé€😀b😀".as_bytes();
+        let mut offset = 0;
+        let mut output = String::new();
+        while offset < bytes.len() {
+            let end = (offset + 4).min(bytes.len());
+            let take = consume(&bytes[offset..end], end == bytes.len());
+            assert!(take > 0);
+            output.push_str(std::str::from_utf8(&bytes[offset..offset + take]).unwrap());
+            offset += take;
+        }
+        assert_eq!(output, "aé€😀b😀");
+        assert_eq!(consume(&[0xf0, 0x9f], false), 0);
+        assert_eq!(consume(&[0xf0, 0x9f], true), 2);
+    }
+
+    #[test]
+    fn kill_requires_known_equal_start_times() {
+        assert!(verified_process(Some(5), Some(5)));
+        for (a, b) in [
+            (None, None),
+            (None, Some(5)),
+            (Some(5), None),
+            (Some(5), Some(9)),
+        ] {
+            assert!(!verified_process(a, b));
+        }
     }
 
     #[test]

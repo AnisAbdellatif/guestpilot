@@ -176,7 +176,10 @@ GUESTPILOT_LIBVIRT=qemu+ssh://ts-homeserver/system
   detached), so they survive helper and session-child restarts (session change, crash). Stopping or
   reinstalling the helper service kills them (Linux: the unit's cgroup; Windows: the reinstall kills the
   helper's processes). Logs live in `C:\ProgramData\guestpilot\jobs` (Linux `/var/lib/guestpilot/jobs`), capped at
-  64 MB each, and are deleted after 7 days
+  64 MB each. Completed groups are cleaned up on job start once their exit marker is over 7 days old
+  and their process is verified gone; live, starting and uncertain jobs stay. Stop refuses live PIDs
+  with missing/mismatched start times or failed process listing (409). The pinned process API still
+  has a check-to-kill PID-reuse race and one-second start-time precision. Log chunks require at least 4 bytes.
 - `vm_close` finds a save prompt through UI Automation: a prompt drawn inside the window (WinUI
   `ContentDialog`, Win11 Notepad) or a window of its own (Win32 MessageBox / TaskDialog), and
   clicks "Don't save" by AutomationId (`SecondaryButton`, `CommandButton_7`), then by name
