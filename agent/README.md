@@ -95,15 +95,21 @@ lose their reader and never get an `.exit` file (they show `running: false`, no 
 
 ### Close
 
-`POST /close` sends `WM_CLOSE` to every visible top-level window that matches, then polls every
-200 ms until `timeout_ms`. A save prompt is a window of the same process that has buttons (Win32
-MessageBox, TaskDialog), or an on-screen `Window` element with buttons inside the window's UIA tree
-(WinUI `ContentDialog`). With `discard` the "don't save" button is invoked, chosen by AutomationId
-first (`SecondaryButton`, `CommandButton_7`, `7`), then by name (`Don't save`, `Nicht speichern`,
-`No`); without `discard` the prompt is reported and left open (listed in `left`, nothing is
-killed). After the timeout, `kill` ends the process of windows still open. The picker is pure and
-tested against `tests/fixtures/notepad_save_dialog.json`, a real Win11 Notepad tree. The tree is cut
-at 600 nodes, so a prompt deep in a huge UI can be missed.
+`POST /close` snapshots all visible top-level windows before sending close requests to selected
+windows, then polls every 200 ms until `timeout_ms`. Only on-screen `Window` elements with buttons
+inside selected windows' UIA trees (WinUI `ContentDialog`) are treated as verified prompts.
+Pre-existing non-target windows are never searched. desktop-kit exposes no external window owner
+relation, so neither the same PID nor new appearance establishes dialog ownership. Newly appearing
+windows (including separate Win32 MessageBox / TaskDialog prompts) are returned in `left` without
+clicking or killing, even with `kill=true`.
+
+With `discard` the "don't save" button is invoked, chosen by AutomationId first (`SecondaryButton`,
+`CommandButton_7`, `7`), then by name (`Don't save`, `Nicht speichern`, `No`); without `discard`
+the prompt is reported and left open (nothing is killed). After timeout, `kill` may end remaining
+target processes subject to the existing process guards. An `hwnd` selector never kills a process
+that still owns non-target windows; `pid` / `process` selection is explicitly process-wide.
+The picker is pure and tested against `tests/fixtures/notepad_save_dialog.json`, a real Win11
+Notepad tree. The tree is cut at 600 nodes, so a prompt deep in a huge UI can be missed.
 
 ### UAC details
 
@@ -111,7 +117,8 @@ The consent dialog is found by process (`consent.exe`) on the `Winlogon` desktop
 clicked by AutomationId, so it works in any display language: `OkButton` (Yes), `CancelButton` (No),
 `CloseButton`. Text comes from `ProgramName`, `PublisherNameLine`, `ExpandedTextLine`. A prompt with
 a password field is `prompt_kind: "credentials"`. After allow/deny it waits up to 5 s for the desktop
-to return to `Default`.
+to return to `Default`. The MCP client requires a reachable helper for both allow and deny;
+without it, only screenshot inspection through QMP is available, never fallback keystrokes.
 
 ### Lock screen
 
@@ -141,7 +148,7 @@ Same binary layout and API, one static musl binary per arch (`guestpilot-agent-l
 - Files under `/var/lib/guestpilot` (0700 root): `guestpilot-agent`, `token`, `cert.pem`, `key.pem`, `jobs/`.
 - `/ui/tree` and `/ui/act` use AT-SPI; `/uac` answers 422 `/uac needs Windows`.
 - `/info` adds `os` (`windows`/`linux`); on Linux `session` is `active`/`locked`/`none`, `desktop` is `x11`/`wayland`/null, no `hkl`.
-- `/close` sends the close request and never answers save prompts (`discard` has no effect).
+- `/close` uses the same conservative targeting rules above; separate save dialogs are left open.
 - Windows list and screenshots work on X11 only.
 
 ## Security

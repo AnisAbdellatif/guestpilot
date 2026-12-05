@@ -250,13 +250,14 @@ async def vm_close(
 ) -> dict:
     """Closes windows the polite way and handles their "save changes?" prompts, instead of
     vm_window close plus finding and clicking the prompt yourself. Give exactly one of hwnd, pid or
-    process (e.g. "notepad.exe"). Sends WM_CLOSE, then for up to `timeout` seconds answers any save
-    prompt: discard=True clicks "Don't save" (found by AutomationId, so any language); discard=False
-    reports the prompt and leaves it open. After the timeout, kill=True ends the process of
-    windows still open. Returns {closed: [hwnd], dialogs: [{hwnd, title, clicked}], killed: [pid],
-    left: [hwnd]}. Note: killing an app skips its own cleanup, e.g. Notepad restores killed tabs.
-    Needs the helper. Linux (X11): sends a close request, waits `timeout`, then kills if kill=True;
-    save prompts are not answered (dialogs is always [], leftover windows go to left)."""
+    process (e.g. "notepad.exe"). Sends a close request, then for up to `timeout` seconds answers
+    verified in-target save prompts: discard=True clicks "Don't save"; discard=False reports them
+    and leaves them open. External dialogs cannot be ownership-verified by the current helper and
+    are left open, even with kill=True. Pre-existing non-target windows are never searched.
+    After the timeout, kill=True may end remaining target processes; hwnd selection never kills
+    a process with non-target windows. pid/process selection is explicitly process-wide.
+    Returns {closed: [hwnd], dialogs: [{hwnd, title, clicked}], killed: [pid], left: [hwnd]}.
+    Killing skips app cleanup, e.g. Notepad restores killed tabs. Needs the helper."""
     body = {"hwnd": hwnd, "pid": pid, "process": process, "discard": discard, "timeout_ms": timeout * 1000, "kill": kill}
     return await _call(vm, "POST", "/close", {k: v for k, v in body.items() if v is not None}, timeout + 30)
 

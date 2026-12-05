@@ -19,7 +19,8 @@ mcp = MCPServer(
         "starts them elevated with no prompt), vm_windows / vm_window, vm_ui_tree and vm_ui_act "
         "(read and drive controls by name: UI Automation on Windows, elevated windows included; AT-SPI on Linux), "
         "vm_wait (instead of sleeping; for_=\"uac\" waits for a UAC prompt, Windows only), vm_uac (Windows only: inspect / allow "
-        "/ deny a UAC prompt; to test the real flow start the program with Start-Process -Verb RunAs "
+        "/ deny a UAC prompt with the helper; without it only screenshot inspection is available; "
+        "to test the real flow start the program with Start-Process -Verb RunAs "
         "as the user, then vm_uac), vm_clipboard / vm_paste, and vm_screenshot (hwnd= for one window, "
         "max_width= to shrink; it also shows the lock screen). For raw input use vm_key / vm_type / vm_click with coordinates from the latest "
         "full-screen screenshot; those need QMP, enabled once per UTM VM with vm_enable_qmp (libvirt VMs have it built in). vm_type "
@@ -31,8 +32,9 @@ mcp = MCPServer(
         "(wait=N, pass next_offset back) instead of a long vm_exec timeout; vm_jobs lists them, "
         "vm_job_stop kills one. vm_ps / vm_kill list and kill processes; vm_events reads Windows event "
         "logs and vm_tail the end of a text file (agent only, no helper). To close a window use "
-        "vm_close, not vm_window close plus clicking the save prompt yourself: it answers the prompt "
-        "(\"Don't save\" by default; Windows) and kills what stays open."
+        "vm_close, not vm_window close plus clicking the save prompt yourself: it answers verified "
+        "in-target prompts (\"Don't save\" by default), leaves ambiguous external dialogs open, "
+        "and only kills remaining processes when targeting is safe."
     ),
 )
 
@@ -243,7 +245,7 @@ async def vm_click(vm: str, x: int, y: int, button: str = "left", double: bool =
         body = {"action": "click", "x": x, "y": y, "button": button, "count": 2 if double else 1}
         await _run(guest.call, vm_id, "POST", "/input", body)
     else:
-        await _run(qmp.pointer, vm_id, x, y, _size(vm_id), button, 2 if double else 1)
+        await _run(qmp.pointer, vm_id, x, y, await _run(_size, vm_id), button, 2 if double else 1)
     return f"clicked {button} at ({x}, {y})"
 
 
@@ -255,7 +257,7 @@ async def vm_scroll(vm: str, x: int, y: int, clicks: int) -> str:
         await _run(guest.call, vm_id, "POST", "/input", {"action": "scroll", "x": x, "y": y, "clicks": clicks})
         return f"scrolled {clicks}"
     button = "wheel-down" if clicks > 0 else "wheel-up"
-    await _run(qmp.pointer, vm_id, x, y, _size(vm_id), button, abs(clicks))
+    await _run(qmp.pointer, vm_id, x, y, await _run(_size, vm_id), button, abs(clicks))
     return f"scrolled {clicks}"
 
 
