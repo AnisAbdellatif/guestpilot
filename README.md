@@ -168,6 +168,24 @@ GUESTPILOT_LIBVIRT=qemu+ssh://ts-homeserver/system
   libvirt host sees it; forwards live for the life of the server. `vm_helper_install` opens the Linux firewall
   to the libvirt host's own address toward the guest (`ip route get` over ssh), since forwarded connections come from there.
 
+### Windows guest (`scripts/deskbox-win.sh`)
+
+An unattended Tiny11/Windows 11 x64 guest on a libvirt host: put the ISO in the libvirt pool `boot-scratch`
+(`DESKBOX_WIN_ISO`), then run, on the host or from the Mac with `LIBVIRT_DEFAULT_URI=qemu+ssh://<host>/system`:
+
+```sh
+scripts/deskbox-win.sh create     # unattended install (answer file on a USB disk), QEMU guest agent, ~15 min
+scripts/deskbox-win.sh helper     # guestpilot helper (needs src/guestpilot/bin/guestpilot-agent-x64.exe: scripts/build_agent.sh)
+scripts/deskbox-win.sh tools      # optimize.ps1 (services, registry, telemetry) + devtools.ps1 (winget toolchain, newest PowerShell)
+scripts/deskbox-win.sh snapshot   # "provisioned" restore point (disk clone); `revert` restores it
+```
+
+- Tiny11 ships its own `autounattend.xml`; ours goes on a USB disk because setup reads that before any CD.
+- Smart App Control's evaluation mode makes every MSI wait 120 s (VS Build Tools has ~69); `firstlogon.ps1` turns it off.
+- Tiny11 strips `VCRUNTIME140.dll` (the helper needs it) and Defender; `firstlogon.ps1` restores the DLL from `HealthAttestationClient`.
+- winget does not run as SYSTEM; the scripts run as the logged-in admin through `vm_job_start(as_="admin")`.
+- libvirt cannot take internal snapshots of this UEFI + TPM guest (raw NVRAM), hence the disk clone.
+
 ## Gotchas
 
 - `vm_exec` runs as the guest agent's user: SYSTEM on Windows (session 0, no desktop), root
