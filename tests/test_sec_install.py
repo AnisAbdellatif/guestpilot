@@ -5,15 +5,15 @@ from pathlib import Path
 
 import pytest
 
-from utm_mcp import guest, macsign, transfer, utm
+from guestpilot import guest, macsign, transfer, utm, vms
 
 _FIXTURE_CERT = (Path(__file__).parent / "fixtures" / "helper-cert.pem").read_text()
 
 
 def test_windows_install_generates_token_in_guest_not_argv(monkeypatch, tmp_path):
     monkeypatch.setattr(utm, "STATE_DIR", tmp_path / "state")
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("uuid-win", vm, "started", "qemu"))
-    exe = tmp_path / "utm-helper-arm64.exe"
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("uuid-win", vm, "started", "qemu"))
+    exe = tmp_path / "guestpilot-agent-arm64.exe"
     exe.write_bytes(b"pe")
     scripts = []
 
@@ -31,14 +31,14 @@ def test_windows_install_generates_token_in_guest_not_argv(monkeypatch, tmp_path
     monkeypatch.setattr(guest, "is_mac", lambda vm: False)
     monkeypatch.setattr(guest, "is_windows", lambda vm: True)
     monkeypatch.setattr(guest, "_ps", fake_ps)
-    monkeypatch.setattr(utm, "execute", fake_exec)
+    monkeypatch.setattr(vms, "execute", fake_exec)
     monkeypatch.setattr(guest, "binary", lambda name: exe)
-    monkeypatch.setattr(transfer, "transfer", lambda *a, **k: 2)
+    monkeypatch.setattr(vms, "transfer", lambda *a, **k: 2)
     monkeypatch.setattr(guest, "_verify_binary", lambda *a, **k: None)
     monkeypatch.setattr(guest, "_await_helper", lambda vm, who: f"installed as {who}")
 
     assert guest.install_helper("vm") == "installed as SYSTEM"
-    assert len(scripts) == 3  # arch probe, _PREPARE, _START
+    assert len(scripts) == 4  # arch probe, old-agent removal, _PREPARE, _START
     for s in scripts:
         assert not re.search(r"[0-9a-fA-F]{64}", s)
 
@@ -55,23 +55,23 @@ def test_prepare_and_uninstall_scripts_reparse_and_owner_hardening():
     assert "S-1-5-18" in prepared and "S-1-5-32-544" in prepared
     assert "icacls $d /setowner '*S-1-5-18' /T /C /L /Q" in prepared
 
-    uninstalled = guest._UNINSTALL.format(dir=guest.DIR, task=guest.TASK)
+    uninstalled = guest._UNINSTALL.format(dir=guest.DIR, task=guest.TASK, agent=guest.AGENT)
     assert "Remove-Item -Recurse" not in uninstalled
     assert "ReparsePoint" in uninstalled
     assert rf"[IO.Directory]::Delete('{guest.DIR}', $false)" in uninstalled
     assert rf'cmd /c rd /s /q "{guest.DIR}"' in uninstalled
     assert f"if (Test-Path '{guest.DIR}') {{ 'dir still there' }}" in uninstalled
     assert f"elseif (Get-ScheduledTask -TaskName '{guest.TASK}') {{ 'task still there' }}" in uninstalled
-    assert "elseif (Get-NetFirewallRule -DisplayName utm-helper) { 'firewall rule still there' }" in uninstalled
+    assert "elseif (Get-NetFirewallRule -DisplayName guestpilot-agent) { 'firewall rule still there' }" in uninstalled
     assert "else { 'ok' }" in uninstalled
 
 
 @pytest.mark.parametrize(
     "kind, guest_path, expected_cmd",
     [
-        ("linux", "/var/lib/utm-mcp/utm-helper", "sha256sum"),
-        ("macos", "/Users/u/Library/Application Support/utm-mcp/utm-helper", "shasum"),
-        ("windows", r"C:\ProgramData\utm-mcp\utm-helper.exe", "Get-FileHash"),
+        ("linux", "/var/lib/guestpilot/guestpilot-agent", "sha256sum"),
+        ("macos", "/Users/u/Library/Application Support/guestpilot/guestpilot-agent", "shasum"),
+        ("windows", r"C:\ProgramData\guestpilot\guestpilot-agent.exe", "Get-FileHash"),
     ],
 )
 def test_verify_binary_passes_on_matching_digest(monkeypatch, tmp_path, kind, guest_path, expected_cmd):
@@ -89,7 +89,7 @@ def test_verify_binary_passes_on_matching_digest(monkeypatch, tmp_path, kind, gu
         return utm.ExecResult(0, f"{digest}  {guest_path}\n", "", False)
 
     monkeypatch.setattr(guest, "_ps", fake_ps)
-    monkeypatch.setattr(utm, "execute", fake_exec)
+    monkeypatch.setattr(vms, "execute", fake_exec)
 
     guest._verify_binary("vm", exe, guest_path, kind)
     assert len(seen) == 1
@@ -104,7 +104,7 @@ def test_verify_binary_passes_on_matching_digest(monkeypatch, tmp_path, kind, gu
 def test_verify_binary_mismatch_or_error_deletes_and_raises(monkeypatch, tmp_path, kind, mode):
     exe = tmp_path / "helper.bin"
     exe.write_bytes(b"helper-payload")
-    guest_path = r"C:\ProgramData\utm-mcp\utm-helper.exe" if kind == "windows" else "/tmp/utm-helper"
+    guest_path = r"C:\ProgramData\guestpilot\guestpilot-agent.exe" if kind == "windows" else "/tmp/guestpilot-agent"
     calls = []
 
     def fake_ps(vm, script, timeout=30):
@@ -124,7 +124,7 @@ def test_verify_binary_mismatch_or_error_deletes_and_raises(monkeypatch, tmp_pat
         return utm.ExecResult(0, "", "", False)
 
     monkeypatch.setattr(guest, "_ps", fake_ps)
-    monkeypatch.setattr(utm, "execute", fake_exec)
+    monkeypatch.setattr(vms, "execute", fake_exec)
 
     with pytest.raises(utm.UtmError, match="SHA-256 mismatch"):
         guest._verify_binary("vm", exe, guest_path, kind)
@@ -139,7 +139,7 @@ def test_verify_binary_mismatch_or_error_deletes_and_raises(monkeypatch, tmp_pat
 @pytest.mark.parametrize("os_kind", ["windows", "linux", "macos"])
 def test_installers_verify_after_transfer_and_before_start(monkeypatch, tmp_path, os_kind):
     monkeypatch.setattr(utm, "STATE_DIR", tmp_path / "state")
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("uuid-1", vm, "started", "apple" if os_kind == "macos" else "qemu"))
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("uuid-1", vm, "started", "apple" if os_kind == "macos" else "qemu"))
     exe = tmp_path / "helper"
     exe.write_bytes(b"bin")
     signed_copy_path = tmp_path / "helper.signed"
@@ -191,11 +191,11 @@ def test_installers_verify_after_transfer_and_before_start(monkeypatch, tmp_path
             return utm.ExecResult(0, _FIXTURE_CERT, "", False)
         return utm.ExecResult(0, "ok\n", "", False)
 
-    monkeypatch.setattr(transfer, "transfer", fake_transfer)
+    monkeypatch.setattr(vms, "transfer", fake_transfer)
     monkeypatch.setattr(guest, "_verify_binary", fake_verify)
     monkeypatch.setattr(guest, "_ps", fake_ps)
     monkeypatch.setattr(guest, "_sh", fake_sh)
-    monkeypatch.setattr(utm, "execute", fake_exec)
+    monkeypatch.setattr(vms, "execute", fake_exec)
 
     assert guest.install_helper("vm") == "ok"
     t_idx = next(i for i, e in enumerate(events) if isinstance(e, tuple) and e[0] == "transfer")
@@ -224,7 +224,7 @@ def test_installers_do_not_start_when_verify_fails(monkeypatch, tmp_path, os_kin
     monkeypatch.setattr(guest, "is_windows", lambda vm: os_kind == "windows")
     monkeypatch.setattr(guest, "binary", lambda name: exe)
     monkeypatch.setattr(macsign, "signed_copy", fake_signed_copy)
-    monkeypatch.setattr(transfer, "transfer", lambda *a, **k: 3)
+    monkeypatch.setattr(vms, "transfer", lambda *a, **k: 3)
 
     def fake_ps(vm, script, timeout=30):
         if "Win32_Processor" in script:
@@ -250,7 +250,7 @@ def test_installers_do_not_start_when_verify_fails(monkeypatch, tmp_path, os_kin
 
     monkeypatch.setattr(guest, "_ps", fake_ps)
     monkeypatch.setattr(guest, "_sh", fake_sh)
-    monkeypatch.setattr(utm, "execute", fake_exec)
+    monkeypatch.setattr(vms, "execute", fake_exec)
 
     with pytest.raises(utm.UtmError, match="SHA-256 mismatch"):
         guest.install_helper("vm")
@@ -259,8 +259,8 @@ def test_installers_do_not_start_when_verify_fails(monkeypatch, tmp_path, os_kin
 
 
 def test_mac_uninstall_cleans_jobs_dir_only_when_owned_and_not_symlink(tmp_path):
-    script = guest._MAC_UNINSTALL.format(dir=guest.MAC_DIR, label=guest.MAC_LABEL)
-    assert 'j=/private/tmp/utm-mcp-jobs; [ -O "$j" ] && [ ! -L "$j" ] && rm -rf "$j"' in script
+    script = guest._MAC_UNINSTALL.format(dir=guest.MAC_DIR, label=guest.MAC_LABEL, agent=guest.AGENT)
+    assert 'j=/private/tmp/guestpilot-jobs; [ -O "$j" ] && [ ! -L "$j" ] && rm -rf "$j"' in script
     assert script.strip().endswith("echo ok")
 
     # Exercise the exact shell condition against a temp directory, a symlink, and a missing path.
@@ -285,7 +285,7 @@ def test_mac_uninstall_cleans_jobs_dir_only_when_owned_and_not_symlink(tmp_path)
 
 @pytest.mark.parametrize("fw_kind", ["ufw", "firewalld"])
 def test_linux_firewall_removes_stale_host_ip_rule_before_adding_new(tmp_path, fw_kind):
-    state_dir = tmp_path / "utm-mcp"
+    state_dir = tmp_path / "guestpilot"
     state_dir.mkdir()
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()

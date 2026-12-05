@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from utm_mcp import qmp, server, transfer, utm
+from guestpilot import qmp, server, transfer, utm
 
 
 def test_execute_qemu_passes_input_via_env_not_argv(monkeypatch):
@@ -35,9 +35,9 @@ def test_execute_qemu_passes_input_via_env_not_argv(monkeypatch):
     assert secret not in c["cmd"] and "secret-tok" not in " ".join(c["cmd"])
     assert c["cmd"] == ["osascript", "-", "uuid-q", "30", "curl", "-K", "-"]
     assert "using input" in c["script"]
-    assert 'system attribute "UTM_MCP_HAS_INPUT"' in c["script"]
-    assert c["env"]["UTM_MCP_HAS_INPUT"] == "1"
-    assert c["env"]["UTM_MCP_INPUT"] == secret
+    assert 'system attribute "GUESTPILOT_HAS_INPUT"' in c["script"]
+    assert c["env"]["GUESTPILOT_HAS_INPUT"] == "1"
+    assert c["env"]["GUESTPILOT_INPUT"] == secret
 
     calls.clear()
     utm.execute("box", ["true"], timeout=10)
@@ -48,6 +48,7 @@ def test_execute_apple_and_capped_write_input_to_stdin(monkeypatch, tmp_path):
     monkeypatch.setattr(utm, "STATE_DIR", tmp_path)
     monkeypatch.setenv("UTM_MCP_SSH_USER", "alice")
     monkeypatch.delenv("UTM_MCP_SSH_KEY", raising=False)
+    monkeypatch.delenv("GUESTPILOT_SSH_KEY", raising=False)
     monkeypatch.setattr(utm, "ips", lambda vm: ["10.0.0.5"])
 
     find_calls = []
@@ -215,6 +216,7 @@ def test_ssh_pins_host_key_and_maps_changed_key_error(monkeypatch, tmp_path):
     monkeypatch.setattr(utm, "STATE_DIR", tmp_path)
     monkeypatch.setenv("UTM_MCP_SSH_USER", "bob")
     monkeypatch.delenv("UTM_MCP_SSH_KEY", raising=False)
+    monkeypatch.delenv("GUESTPILOT_SSH_KEY", raising=False)
     monkeypatch.setattr(utm, "ips", lambda vm: ["192.168.64.9"])
 
     seen = {}

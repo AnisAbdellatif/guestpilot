@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import utm
+from . import utm, vms
 
 
 def host_ip_facing(guest_ip: str) -> str:
@@ -31,9 +31,9 @@ _usable_ipv4 = utm._usable_ipv4
 
 def guest_ipv4(vm: str) -> str:
     """The guest's first IPv4 address (asks the guest agent)."""
-    ip = next((ip for ip in utm.ips(vm) if _usable_ipv4(ip)), None)
+    ip = next((ip for ip in vms.ips(vm) if _usable_ipv4(ip)), None)
     if ip is None:
-        raise utm.UtmError("the guest reports no IPv4 address")
+        raise vms.VmError("the guest reports no IPv4 address")
     return ip
 
 
@@ -216,21 +216,21 @@ def serve_once(bind_ip: str, local: Path, upload: bool, run_guest: Callable[[str
 def transfer(vm: str, local: Path, guest_path: str, upload: bool) -> int:
     """Copies `local` to `guest_path` (or the reverse when `upload`) through a one-shot server
     and the guest's curl; returns the file size."""
-    result: list[utm.ExecResult] = []
+    result: list[vms.ExecResult] = []
 
     def guest_side(url: str) -> None:
-        result.append(utm.execute(vm, curl_argv(guest_path, upload), 3600, input=f'url = "{url}"\n'))
+        result.append(vms.execute(vm, curl_argv(guest_path, upload), 3600, input=f'url = "{url}"\n'))
 
     res = serve_once(host_ip_facing(guest_ipv4(vm)), local, upload, guest_side)
     try:
         r = result[0]
         if r.exit_code != 0:
             if res.claimed and "410" in r.stderr:  # our claim went to someone else: curl got 410 Gone
-                raise utm.UtmError(_INTERCEPTED)
-            raise utm.UtmError(f"guest curl failed (exit {r.exit_code}): {r.stderr.strip() or r.stdout.strip()}")
+                raise vms.VmError(_INTERCEPTED)
+            raise vms.VmError(f"guest curl failed (exit {r.exit_code}): {r.stderr.strip() or r.stdout.strip()}")
         if upload:
             if not (res.complete and res.part is not None):
-                raise utm.UtmError("upload did not complete")
+                raise vms.VmError("upload did not complete")
             os.replace(res.part, local)
         return local.stat().st_size
     finally:

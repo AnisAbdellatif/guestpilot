@@ -14,7 +14,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v5
       - run: uv run --locked pytest  # VM tests skip without UTM_TEST_VM / UTM_TEST_LINUX_VM
-  helper:
+  agent:
     runs-on: ubuntu-latest
     env:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
@@ -24,7 +24,7 @@ jobs:
       CFLAGS_x86_64_unknown_linux_musl: -nostdlibinc -DRING_CORE_NOSTDLIBINC=1 -ffreestanding
     defaults:
       run:
-        working-directory: helper
+        working-directory: agent
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,7 +35,7 @@ jobs:
           targets: aarch64-unknown-linux-musl,x86_64-unknown-linux-musl,x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: helper
+          workspaces: agent
       - run: cargo install cargo-xwin --locked
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings

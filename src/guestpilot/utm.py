@@ -12,17 +12,17 @@ import selectors
 import shlex
 import subprocess
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
-STATE_DIR = Path(os.environ.get("UTM_MCP_STATE") or Path.home() / ".local/state/utm-mcp")
+from .vms import env, ExecResult, Vm, VmError, check_snapshot, check_stop  # noqa: F401  (re-exported: callers and tests still say utm.Vm)
+
+STATE_DIR = Path(env("STATE") or Path.home() / ".local/state/guestpilot")
 
 
 def state_dir() -> Path:
     """Host-side state (helper cert pins, ssh known_hosts, signing keychain), private to the user."""
     STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     return STATE_DIR
-
 
 SEP = "\x1f"  # ASCII unit separator: never appears in VM names or command output in practice
 
@@ -89,9 +89,9 @@ on run argv
   set exe to item 3 of argv
   set args to {}
   if (count of argv) > 3 then set args to items 4 thru -1 of argv
-  set hasInput to (system attribute "UTM_MCP_HAS_INPUT") is "1"
+  set hasInput to (system attribute "GUESTPILOT_HAS_INPUT") is "1"
   set stdinText to ""
-  if hasInput then set stdinText to system attribute "UTM_MCP_INPUT"
+  if hasInput then set stdinText to system attribute "GUESTPILOT_INPUT"
   set s to character id 31
   tell application "UTM"
     if hasInput then
@@ -177,24 +177,7 @@ end run
 """
 
 
-class UtmError(RuntimeError):
-    pass
-
-
-@dataclass
-class Vm:
-    id: str
-    name: str
-    status: str
-    backend: str
-
-
-@dataclass
-class ExecResult:
-    exit_code: int | None
-    stdout: str
-    stderr: str
-    timed_out: bool
+UtmError = VmError  # the old name, still raised and caught across the tree
 
 
 def osa(script: str, *args: str, timeout: float = 120, env: dict | None = None) -> str:
@@ -227,8 +210,7 @@ def start(vm: str) -> None:
 
 
 def stop(vm: str, method: str = "request") -> None:
-    if method not in ("request", "force", "kill"):
-        raise UtmError("method must be request, force or kill")
+    check_stop(method)
     osa(_STOP, vm, method)
 
 
@@ -291,17 +273,17 @@ def _usable_ipv4(ip: str) -> bool:
 
 
 def _ssh(vm_id: str, argv: list[str], timeout: float, input: str | None = None) -> ExecResult:
-    """Apple Virtualization guests have no guest agent: run over SSH as UTM_MCP_SSH_USER (key
-    UTM_MCP_SSH_KEY, else the usual ones; never a password). Host keys are pinned per VM in
+    """Apple Virtualization guests have no guest agent: run over SSH as GUESTPILOT_SSH_USER (key
+    GUESTPILOT_SSH_KEY, else the usual ones; never a password). Host keys are pinned per VM in
     state_dir()/known_hosts (trust on first use via HostKeyAlias)."""
-    user = os.environ.get("UTM_MCP_SSH_USER")
+    user = env("SSH_USER")
     if not user:
-        raise UtmError("Apple-backend VMs have no guest agent: enable Remote Login in the guest, authorize a key and set UTM_MCP_SSH_USER (and UTM_MCP_SSH_KEY)")
+        raise UtmError("Apple-backend VMs have no guest agent: enable Remote Login in the guest, authorize a key and set GUESTPILOT_SSH_USER (and GUESTPILOT_SSH_KEY)")
     ip = next((i for i in ips(vm_id) if _usable_ipv4(i)), None)
     if ip is None:
         raise UtmError("the guest reports no IPv4 address")
     known_hosts = state_dir() / "known_hosts"
-    key = os.environ.get("UTM_MCP_SSH_KEY")
+    key = env("SSH_KEY")
     cmd = ["ssh", "-a", "-x", "-o", "ClearAllForwardings=yes",
            "-o", "BatchMode=yes",
            "-o", f"HostKeyAlias=utm-{vm_id}",
@@ -324,11 +306,14 @@ def execute(vm: str, argv: list[str], timeout: float = 60, input: str | None = N
     """Runs argv[0] with argv[1:] in the guest (as the guest agent's user) and waits for it."""
     if not argv:
         raise UtmError("argv must name an executable")
-    v = find(vm)
-    if v.backend == "apple":
-        return _ssh(v.id, argv, timeout, input)
-    env = {"UTM_MCP_HAS_INPUT": "1", "UTM_MCP_INPUT": input} if input is not None else None
-    return parse_exec(osa(_EXEC, v.id, str(timeout), *argv, timeout=timeout + 60, env=env))
+    return _exec(find(vm), argv, timeout, input)
+
+
+def _exec(vm: Vm, argv: list[str], timeout: float, input: str | None = None) -> ExecResult:
+    if vm.backend == "apple":
+        return _ssh(vm.id, argv, timeout, input)
+    env = {"GUESTPILOT_HAS_INPUT": "1", "GUESTPILOT_INPUT": input} if input is not None else None
+    return parse_exec(osa(_EXEC, vm.id, str(timeout), *argv, timeout=timeout + 60, env=env))
 
 
 def parse_exec(out: str) -> ExecResult:
@@ -340,13 +325,56 @@ def parse_exec(out: str) -> ExecResult:
 
 
 def snapshots(vm: str, action: str, name: str = "") -> str:
-    if action not in ("list", "create", "restore", "delete"):
-        raise UtmError("action must be list, create, restore or delete")
-    if action != "list" and not name:
-        raise UtmError(f"{action} needs a snapshot name")
+    check_snapshot(action, name)
     return osa(_SNAPSHOTS, vm, action, name, timeout=600)
 
 
 def set_qmp_arg(vm: str, arg: str) -> str:
     """Sets a VM's -qmp argument, dropping older -qmp entries; returns 'added', 'replaced' or 'present'."""
     return osa(_SET_QMP_ARG, vm, arg)
+
+
+class UtmBackend:
+    label = "utm"
+    qmp_needs_setup = True
+
+    def list_vms(self) -> list[Vm]:
+        return list_vms()
+
+    def start(self, vm: Vm) -> None:
+        start(vm.id)
+
+    def stop(self, vm: Vm, method: str) -> None:
+        stop(vm.id, method)
+
+    def ips(self, vm: Vm) -> list[str]:
+        return ips(vm.id)
+
+    def execute(self, vm: Vm, argv: list[str], timeout: float, input: str | None = None) -> ExecResult:
+        return _exec(vm, argv, timeout, input)
+
+    def snapshots(self, vm: Vm, action: str, name: str) -> str:
+        return snapshots(vm.id, action, name)
+
+    def qmp(self, vm: Vm, commands: list[tuple[str, dict]]) -> object:
+        from . import qmp
+
+        return qmp._socket_run(vm.id, commands)
+
+    def screenshot_ppm(self, vm: Vm) -> bytes:
+        from . import qmp
+
+        return qmp._screendump_ppm(vm.id)
+
+    def transfer(self, vm: Vm, local: Path, guest_path: str, upload: bool) -> int:
+        from . import transfer
+
+        return transfer.transfer(vm.id, local, guest_path, upload)
+
+    def endpoint(self, vm: Vm, ip: str, port: int) -> tuple[str, int]:
+        return ip, port
+
+    def peer_ip(self, vm: Vm, ip: str) -> str:
+        from . import transfer
+
+        return transfer.host_ip_facing(ip)

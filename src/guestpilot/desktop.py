@@ -10,11 +10,11 @@ import json
 
 from mcp.server.mcpserver import Image
 
-from . import guest, qmp, utm
+from . import guest, qmp, vms
 
 
 async def _call(vm: str, method: str, path: str, body: dict | None = None, timeout: float = 60) -> dict | list:
-    vm_id = (await asyncio.to_thread(utm.find, vm)).id
+    vm_id = (await asyncio.to_thread(vms.find, vm)).id
     return await asyncio.to_thread(guest.call, vm_id, method, path, body, None, timeout)
 
 
@@ -124,7 +124,7 @@ async def vm_uac(vm: str, action: str = "inspect", timeout: int = 10) -> list | 
     vm_run_user(["powershell.exe", "-Command", "Start-Process cmd.exe -Verb RunAs"], wait=False),
     then vm_wait(for_="uac"). Without the helper (or when /info errors with 5xx) it falls back to
     QMP keys / screenshot and says so; for admin programs without any prompt use as_="admin"."""
-    vm_id = (await asyncio.to_thread(utm.find, vm)).id
+    vm_id = (await asyncio.to_thread(vms.find, vm)).id
     try:
         # a stopped helper drops packets (Windows firewall), so /uac alone would hang for timeout+30 s
         await _call(vm, "GET", "/info", timeout=3)
@@ -143,7 +143,7 @@ async def _uac_via_qmp(vm_id: str, action: str, why: Exception) -> list | dict:
     if action == "inspect":
         return [Image(data=await asyncio.to_thread(qmp.screenshot, vm_id), format="png"), note]
     if action not in _UAC_KEYS:
-        raise utm.UtmError(f"unknown action {action!r}: inspect, allow or deny")
+        raise vms.VmError(f"unknown action {action!r}: inspect, allow or deny")
     await asyncio.to_thread(qmp.send_keys, vm_id, _UAC_KEYS[action])
     return {"ok": True, "via": "qmp", "note": note}
 

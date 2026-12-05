@@ -2,11 +2,11 @@ import asyncio
 
 import pytest
 
-from utm_mcp import guest, qmp, server, utm
+from guestpilot import guest, qmp, server, utm, vms
 
 
 def _setup(monkeypatch, call_fn, backend="qemu"):
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("id1", vm, "started", backend))
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("id1", vm, "started", backend))
     monkeypatch.setattr(guest, "call", call_fn)
     monkeypatch.setattr(qmp, "send_keys", lambda *a: pytest.fail("QMP used"))
     monkeypatch.setattr(guest, "layout", lambda *a: pytest.fail("layout lookup used"))

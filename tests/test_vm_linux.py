@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from utm_mcp import desktop as d, guest, ops, server, utm
+from guestpilot import desktop as d, guest, ops, server, utm
 
 VM = os.environ.get("UTM_TEST_LINUX_VM", "")
 APP = os.environ.get("UTM_TEST_APP", "mousepad")
@@ -61,7 +61,7 @@ async def main():
         await step("foreground", d.vm_wait(VM, "foreground", title=APP.capitalize(), timeout=5), lambda r: r["ok"])
         await step("shot window", server.vm_screenshot(VM, hwnd=hwnd), lambda r: isinstance(r, list))
         await step("ui tree", d.vm_ui_tree(VM, hwnd, max_depth=8), lambda r: "Document" in r or "Edit" in r)
-        await step("ui act set_value", d.vm_ui_act(VM, "set_value", role="Edit", value="utm-helper ✓", hwnd=hwnd), lambda r: r.get("ok"))
+        await step("ui act set_value", d.vm_ui_act(VM, "set_value", role="Edit", value="guestpilot-agent ✓", hwnd=hwnd), lambda r: r.get("ok"))
     await step("shot full", server.vm_screenshot(VM, max_width=640), lambda r: r is not None)
     await step("clip set", server.vm_clipboard(VM, "hé ✓ linux"))
     await step("clip get", server.vm_clipboard(VM), lambda r: r == "hé ✓ linux")

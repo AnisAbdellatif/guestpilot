@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from utm_mcp import guest, ops, server, utm
+from guestpilot import guest, ops, server, utm, vms
 
 _CERT = Path(__file__).parent / "fixtures" / "helper-cert.pem"
 _KEY = Path(__file__).parent / "fixtures" / "helper-key.pem"
@@ -304,9 +304,9 @@ def test_forget_and_lifecycle_clear_resolved_vm_id(monkeypatch):
     guest._conn["my-vm"] = ("10.0.0.9", "other", "fp9")
     monkeypatch.setattr(guest, "is_mac", lambda vm: False)
     monkeypatch.setattr(guest, "is_windows", lambda vm: False)
-    monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=60: utm.ExecResult(0, "", "", False))
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("uuid-1", "my-vm", "stopped", "qemu"))
-    monkeypatch.setattr(utm, "start", lambda vm: None)
+    monkeypatch.setattr(vms, "execute", lambda vm, argv, timeout=60: utm.ExecResult(0, "", "", False))
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("uuid-1", "my-vm", "stopped", "qemu"))
+    monkeypatch.setattr(vms, "start", lambda vm: None)
 
     async def ready(vm, timeout=300):
         return {"ready": True}
@@ -316,9 +316,9 @@ def test_forget_and_lifecycle_clear_resolved_vm_id(monkeypatch):
     assert "uuid-1" not in guest._conn
     assert "my-vm" in guest._conn
 
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("uuid-2", "box", "started", "qemu"))
-    monkeypatch.setattr(utm, "stop", lambda vm, method="request": None)
-    monkeypatch.setattr(utm, "snapshots", lambda vm, action, name="": "")
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("uuid-2", "box", "started", "qemu"))
+    monkeypatch.setattr(vms, "stop", lambda vm, method="request": None)
+    monkeypatch.setattr(vms, "snapshots", lambda vm, action, name="": "")
 
     guest._conn["uuid-2"] = ("10.0.0.6", "tok2", "fp2")
     asyncio.run(server.vm_start("box", wait_for_agent=False))

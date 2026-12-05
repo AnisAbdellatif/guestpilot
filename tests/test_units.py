@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from utm_mcp import guest, keys, qmp, transfer, utm
+from guestpilot import guest, keys, qmp, transfer, utm
 
 
 def test_combos_for_maps_case_symbols_and_whitespace():
@@ -87,20 +87,20 @@ def fake_qmp(monkeypatch, replies, vm_id="vm"):
     return seen
 
 
-def test_run_sends_capabilities_first_and_skips_events(monkeypatch):
+def test_run_sends_capabilities_first_and_skips_events(monkeypatch, utm_qmp):
     seen = fake_qmp(monkeypatch, [{"return": {}}, {"return": {"UUID": "vm"}}, {"return": {}}, {"return": {"ok": 1}}])
     qmp.send_keys("vm", ["ctrl-alt-delete", "ret"])
     assert [m["execute"] for m in seen] == ["qmp_capabilities", "query-uuid", "send-key", "send-key"]
     assert [k["data"] for k in seen[2]["arguments"]["keys"]] == ["ctrl", "alt", "delete"]
 
 
-def test_run_raises_qmp_errors(monkeypatch):
+def test_run_raises_qmp_errors(monkeypatch, utm_qmp):
     fake_qmp(monkeypatch, [{"return": {}}, {"return": {"UUID": "vm"}}, {"error": {"class": "GenericError", "desc": "nope"}}])
     with pytest.raises(qmp.QmpError, match="nope"):
         qmp.execute("vm", "screendump", {})
 
 
-def test_unreachable_qmp_says_how_to_fix(monkeypatch):
+def test_unreachable_qmp_says_how_to_fix(monkeypatch, utm_qmp):
     d = tempfile.mkdtemp(dir="/tmp")
     try:
         monkeypatch.setattr(qmp, "SOCK_DIR", Path(d))
@@ -152,15 +152,15 @@ def test_ppm_to_png_rejects_garbage():
             qmp.ppm_to_png(bad)
 
 
-def test_screenshot_asks_for_ppm_and_returns_png(monkeypatch, tmp_path):
+def test_screenshot_asks_for_ppm_and_returns_png(monkeypatch, tmp_path, utm_qmp):
     seen = {}
 
-    def execute(vm_id, command, arguments=None, timeout=15):
-        seen.update(arguments)
-        open(arguments["filename"], "wb").write(b"P6\n1 1\n255\n\x01\x02\x03")
+    def socket_run(vm_id, commands, timeout=15):
+        seen.update(commands[0][1])
+        open(commands[0][1]["filename"], "wb").write(b"P6\n1 1\n255\n\x01\x02\x03")
 
     monkeypatch.setattr(qmp, "EXCHANGE", tmp_path)
-    monkeypatch.setattr(qmp, "execute", execute)
+    monkeypatch.setattr(qmp, "_socket_run", socket_run)
     assert qmp.png_size(qmp.screenshot("vm")) == (1, 1) and seen["format"] == "ppm"
     assert list(tmp_path.iterdir()) == []
 
@@ -202,3 +202,11 @@ def test_read_reply_rejects_malformed_or_oversized_lines():
     assert qmp._read_reply(io.StringIO('{"event": "NOISE"}\n' + exact_limit)) == "a" * (
         (1 << 20) - len('{"return": ""}\n')
     )
+
+def test_env_prefers_the_new_name_and_falls_back_to_the_old(monkeypatch):
+    from guestpilot import vms
+    monkeypatch.delenv("GUESTPILOT_SSH_USER", raising=False)
+    monkeypatch.setenv("UTM_MCP_SSH_USER", "old")
+    assert vms.env("SSH_USER") == "old"
+    monkeypatch.setenv("GUESTPILOT_SSH_USER", "new")
+    assert vms.env("SSH_USER") == "new"

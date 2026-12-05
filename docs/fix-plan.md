@@ -1,7 +1,7 @@
 # Follow-up plan: close the gaps left by the Linux port
 
-Owners: DK = desktop-kit (`~/dev/desktop-kit`, becomes 0.4.0), H = helper (`utm-mcp/helper`, 0.5.0),
-PY = Python package + repo tooling (`utm-mcp`). During development the helper depends on desktop-kit by
+Owners: DK = desktop-kit (`~/dev/desktop-kit`, becomes 0.4.0), H = agent (`guestpilot/agent`, 0.5.0),
+PY = Python package + repo tooling (`guestpilot`). During development the helper depends on desktop-kit by
 path (`../../desktop-kit`); the orchestrator switches it to the `v0.4.0` git tag at the end.
 
 ## Decisions
@@ -12,7 +12,7 @@ path (`../../desktop-kit`); the orchestrator switches it to the `v0.4.0` git tag
 | Wayland windows / capture | **Not fixed.** Capture needs the desktop portal (a human click per session); window control has no cross-desktop API. Stays 422 / QMP fallback, documented |
 | `primary` false on one screen | First monitor counts as primary when xrandr marks none (DK2) |
 | Linux keyboard layout in `/info` | `_XKB_RULES_NAMES` root property (DK2) → `/info.xkb` (H2) → `guest.detect` (PY) |
-| Jobs die with the session child | Each job gets its own runner process, `utm-helper --job <id>`, that outlives helper restarts, on both OSes (H1) |
+| Jobs die with the session child | Each job gets its own runner process, `guestpilot-agent --job <id>`, that outlives helper restarts, on both OSes (H1) |
 | Firewall | Installer opens 47123 for the host's IP when ufw or firewalld is active (PY) |
 | No uninstall | `vm_helper_uninstall` for both OSes (PY) |
 | Linux smoke not pytest | Convert, app configurable (PY) |
@@ -97,14 +97,14 @@ Files: `src/router.rs`, `src/ui.rs`, `src/close.rs`, `src/closebtn.rs`, `src/inf
 
 ## PY
 
-Files: `src/utm_mcp/{guest,server,transfer,ops,desktop}.py`, `tests/`, `scripts/build_helper.sh`, `.github/workflows/`, README.
+Files: `src/guestpilot/{guest,server,transfer,ops,desktop}.py`, `tests/`, `scripts/build_agent.sh`, `.github/workflows/`, README.
 
 - Firewall (Linux install): after the unit starts, if `ufw status` says active: `ufw allow from <host ip> to any port 47123 proto tcp`;
   elif `firewall-cmd --state` is running: a permanent + runtime rich rule for the host IP and port. Host IP =
   `transfer.host_ip_facing(<guest ip>)` (check the real helper name in transfer.py). Uninstall removes it.
-- `vm_helper_uninstall(vm)`: Windows: stop + unregister the task, kill `utm-helper.exe`, remove the `utm-helper`
-  firewall rule, delete `C:\ProgramData\utm-mcp`. Linux: `systemctl disable --now utm-mcp-helper`, remove the unit,
-  `daemon-reload`, `pkill -x utm-helper`, drop the firewall rule, `rm -rf /var/lib/utm-mcp`. Clear `_conn`. Register in
+- `vm_helper_uninstall(vm)`: Windows: stop + unregister the task, kill `guestpilot-agent.exe`, remove the `guestpilot-agent`
+  firewall rule, delete `C:\ProgramData\guestpilot`. Linux: `systemctl disable --now guestpilot-agent`, remove the unit,
+  `daemon-reload`, `pkill -x guestpilot-agent`, drop the firewall rule, `rm -rf /var/lib/guestpilot`. Clear `_conn`. Register in
   server.py; unit tests with a fake `utm.execute`.
 - Layout: `guest.detect` on Linux tries helper `/info` `xkb` first (`keys.from_xkb(layout.split(",")[0], variant.split(",")[0])`),
   then the current localectl path.
@@ -112,11 +112,11 @@ Files: `src/utm_mcp/{guest,server,transfer,ops,desktop}.py`, `tests/`, `scripts/
   `UTM_TEST_APP` (default `mousepad`). Add: ui tree has a `Document`/`Edit`, `ui_act set_value`, `vm_close` answers the
   save prompt (`dialogs[0].clicked` set), layout from `xkb`.
 - Releases:
-  - `scripts/build_helper.sh` portable (macOS and ubuntu: use `llvm`/`lld` from brew only when present; `rust-lld` for musl).
+  - `scripts/build_agent.sh` portable (macOS and ubuntu: use `llvm`/`lld` from brew only when present; `rust-lld` for musl).
   - `.github/workflows/ci.yml` (push/PR): `uv run pytest` (without VM tests), helper `cargo fmt --check`, `cargo clippy`
     for host, `aarch64-unknown-linux-musl`, and Windows via `cargo xwin`, `cargo test`.
   - `.github/workflows/release.yml` (tags `v*`): build the 4 binaries, `SHA256SUMS`, create a GitHub release with them.
-  - `install_helper`: when `bin/<name>` is missing, download `https://github.com/AnisAbdellatif/utm-mcp/releases/download/v<package version>/<name>`
+  - `install_helper`: when `bin/<name>` is missing, download `https://github.com/AnisAbdellatif/guestpilot/releases/download/v<package version>/<name>`
     and `SHA256SUMS` into `bin/`, verify the hash, else error with the build hint. Version from `importlib.metadata`
     (`pyproject.toml` is the source; bump it to 0.5.0). Tests with a fake urlopen.
 - README: uninstall, firewall, release download, Wayland limits.

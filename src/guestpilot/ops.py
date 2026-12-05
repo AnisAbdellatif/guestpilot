@@ -10,7 +10,7 @@ import re
 import time
 import urllib.parse
 
-from . import guest, utm
+from . import guest, vms
 from .desktop import _call, _compact
 
 _now = time.monotonic
@@ -24,19 +24,19 @@ _QUOTES = "'‘’‚‛"
 def _ps_str(s: str) -> str:
     """`s` as a PowerShell single-quoted literal: every quote character doubled, nothing else is special."""
     if "\x00" in s:
-        raise utm.UtmError("a value contains a NUL character")
+        raise vms.VmError("a value contains a NUL character")
     return "'" + "".join(c * 2 if c in _QUOTES else c for c in s) + "'"
 
 
 def _name(what: str, value: str) -> str:
     if not _NAME.fullmatch(value):
-        raise utm.UtmError(f"{what} may only contain letters, digits, spaces and _ . - /")
+        raise vms.VmError(f"{what} may only contain letters, digits, spaces and _ . - /")
     return value
 
 
 def _int(what: str, value: int, low: int, high: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
-        raise utm.UtmError(f"{what} must be an integer from {low} to {high}")
+        raise vms.VmError(f"{what} must be an integer from {low} to {high}")
     return value
 
 
@@ -44,9 +44,9 @@ async def _ps(vm: str, script: str, timeout: float = 60) -> str:
     """Runs a PowerShell script as SYSTEM through the guest agent; -EncodedCommand keeps every value out of the command line."""
     enc = base64.b64encode(("[Console]::OutputEncoding = [Text.Encoding]::UTF8\n" + script).encode("utf-16-le")).decode()
     argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc]
-    r = await asyncio.to_thread(utm.execute, vm, argv, timeout)
+    r = await asyncio.to_thread(vms.execute, vm, argv, timeout)
     if r.exit_code != 0:
-        raise utm.UtmError(f"guest powershell failed (exit {r.exit_code}): {(r.stderr or r.stdout).strip()[:500]}")
+        raise vms.VmError(f"guest powershell failed (exit {r.exit_code}): {(r.stderr or r.stdout).strip()[:500]}")
     return r.stdout.strip()
 
 
@@ -98,8 +98,8 @@ async def vm_ready(vm: str, timeout: int = 180, need_helper: bool = True) -> dic
     while True:
         bare = False  # Linux guest without the helper installed: the agent alone counts
         try:
-            out["agent"] = bool(await asyncio.to_thread(utm.ips, vm))
-        except utm.UtmError:
+            out["agent"] = bool(await asyncio.to_thread(vms.ips, vm))
+        except vms.VmError:
             out["agent"] = False
         if out["agent"] and need_helper:
             if windows is None:
@@ -107,7 +107,7 @@ async def vm_ready(vm: str, timeout: int = 180, need_helper: bool = True) -> dic
             try:
                 info = await _call(vm, "GET", "/info", timeout=3)
                 out.update(helper=True, user=info.get("user") or None, session=info.get("session"), desktop=info.get("desktop"))
-            except utm.UtmError as e:
+            except vms.VmError as e:
                 out["helper"] = False
                 bare = not windows and "not installed" in str(e)
         needs = need_helper and not bare
@@ -128,22 +128,22 @@ async def vm_reboot(vm: str, timeout: int = 300) -> dict:
     hasn't powered off after 120 s it is forced off (unsaved work is lost)."""
     if await asyncio.to_thread(guest.is_mac, vm):  # no guest agent: ask UTM for a clean shutdown
         windows = False
-        await asyncio.to_thread(utm.stop, vm, "request")
+        await asyncio.to_thread(vms.stop, vm, "request")
     else:
         windows = await asyncio.to_thread(guest.is_windows, vm)
         argv = ["shutdown.exe", "/s", "/t", "0"] if windows else ["/bin/sh", "-c", "(sleep 1; systemctl poweroff) >/dev/null 2>&1 &"]
         try:
-            await asyncio.to_thread(utm.execute, vm, argv, 15)
-        except utm.UtmError:
+            await asyncio.to_thread(vms.execute, vm, argv, 15)
+        except vms.VmError:
             pass  # the guest can go down before the agent answers; the status loop below decides
     start, forced = _now(), False
-    while (found := await asyncio.to_thread(utm.find, vm)).status != "stopped":
+    while (found := await asyncio.to_thread(vms.find, vm)).status != "stopped":
         if not forced and _now() - start > 120:
-            await asyncio.to_thread(utm.stop, vm, "force")
+            await asyncio.to_thread(vms.stop, vm, "force")
             forced = True
         await asyncio.sleep(2)
     guest.forget(found.id)
-    await asyncio.to_thread(utm.start, vm)
+    await asyncio.to_thread(vms.start, vm)
     return {**await vm_ready(vm, timeout=timeout), "forced_off": forced}
 
 
@@ -178,7 +178,7 @@ def _events_script(log: str, provider: str | None, level: str | None, since_minu
     if provider is not None:
         _name("provider", provider)
     if level is not None and level not in _LEVELS:
-        raise utm.UtmError(f"level must be one of {', '.join(_LEVELS)}")
+        raise vms.VmError(f"level must be one of {', '.join(_LEVELS)}")
     minutes, count = _int("since_minutes", since_minutes, 1, 525_600), _int("max", max, 1, 1000)
     lines = ["$ErrorActionPreference = 'Stop'", f"$f = @{{ LogName = {_ps_str(log)}; StartTime = (Get-Date).AddMinutes(-{minutes}) }}"]
     if provider is not None:
@@ -216,7 +216,7 @@ async def vm_events(
     case-insensitive text match on the message. Runs through the guest agent, no helper needed."""
     script = _events_script(log, provider, level, since_minutes, contains, max)
     if not await asyncio.to_thread(guest.is_windows, vm):
-        raise utm.UtmError("vm_events reads Windows event logs; this guest is not Windows")
+        raise vms.VmError("vm_events reads Windows event logs; this guest is not Windows")
     return await _ps(vm, script, 120)
 
 
@@ -233,9 +233,9 @@ async def vm_tail(vm: str, path: str, lines: int = 100) -> str:
         return out[-MAX_TAIL_BYTES:]
     else:
         argv = ["tail", "-n", str(n), "--", path]
-    r = await asyncio.to_thread(utm.execute, vm, argv, 60)
+    r = await asyncio.to_thread(vms.execute, vm, argv, 60)
     if r.exit_code != 0:
-        raise utm.UtmError(f"tail failed (exit {r.exit_code}): {r.stderr.strip()[:300]}")
+        raise vms.VmError(f"tail failed (exit {r.exit_code}): {r.stderr.strip()[:300]}")
     return r.stdout[-MAX_TAIL_BYTES:]
 
 

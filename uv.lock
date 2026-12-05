@@ -820,7 +820,7 @@ wheels = [
 ]
 
 [[package]]
-name = "utm-mcp"
+name = "guestpilot"
 version = "0.5.0"
 source = { editable = "." }
 dependencies = [

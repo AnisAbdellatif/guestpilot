@@ -9,7 +9,7 @@ import urllib.request
 
 import pytest
 
-from utm_mcp import guest, ops, transfer, utm
+from guestpilot import guest, ops, transfer, utm
 
 
 def _raw_http(url: str, raw_request: bytes) -> int:
@@ -141,6 +141,7 @@ def test_ssh_disables_forwarding_and_keeps_host_key_options(monkeypatch, tmp_pat
     monkeypatch.setattr(utm, "STATE_DIR", tmp_path)
     monkeypatch.setenv("UTM_MCP_SSH_USER", "alice")
     monkeypatch.delenv("UTM_MCP_SSH_KEY", raising=False)
+    monkeypatch.delenv("GUESTPILOT_SSH_KEY", raising=False)
     monkeypatch.setattr(utm, "ips", lambda vm: ["10.0.0.9"])
     seen = {}
 
@@ -242,6 +243,7 @@ def test_ssh_rejects_unusable_ips_and_puts_double_dash_before_destination(monkey
     monkeypatch.setattr(utm, "STATE_DIR", tmp_path)
     monkeypatch.setenv("UTM_MCP_SSH_USER", "alice")
     monkeypatch.delenv("UTM_MCP_SSH_KEY", raising=False)
+    monkeypatch.delenv("GUESTPILOT_SSH_KEY", raising=False)
     monkeypatch.setattr(utm, "_capped", lambda *a, **k: pytest.fail("ssh invoked on invalid IP"))
 
     bad_ips = ["127.0.0.1", "169.254.1.1", "224.0.0.1", "0.0.0.0", "-oProxyCommand=x.y", "fe80::1"]

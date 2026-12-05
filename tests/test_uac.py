@@ -4,13 +4,13 @@ import base64
 import pytest
 from mcp.server.mcpserver import Image
 
-from utm_mcp import desktop, guest, qmp, utm
+from guestpilot import desktop, guest, qmp, utm, vms
 
 
 @pytest.fixture
 def keys(monkeypatch):
     sent = []
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("id1", vm, "started", "qemu"))
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("id1", vm, "started", "qemu"))
     monkeypatch.setattr(qmp, "send_keys", lambda vm_id, combos: sent.append(combos))
     monkeypatch.setattr(qmp, "screenshot", lambda vm_id: b"\x89PNG-qmp")
     return sent
@@ -47,7 +47,7 @@ def test_uac_4xx_is_an_error_and_sends_no_keys(keys, monkeypatch, code):
 def test_uac_inspect_returns_the_screenshot_and_the_json(monkeypatch):
     png = b"\x89PNG-helper"
     reply = {"program": "cmd", "screenshot": base64.b64encode(png).decode()}
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("id1", vm, "started", "qemu"))
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("id1", vm, "started", "qemu"))
     seen = {}
     monkeypatch.setattr(guest, "call", lambda vm, m, p, body=None, *a: seen.update(path=p, body=body) or reply)
     shot, text = asyncio.run(desktop.vm_uac("vm", "inspect", timeout=4))
@@ -57,7 +57,7 @@ def test_uac_inspect_returns_the_screenshot_and_the_json(monkeypatch):
 
 def test_run_user_passes_as_on_the_wire(monkeypatch):
     seen = {}
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("id1", vm, "started", "qemu"))
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("id1", vm, "started", "qemu"))
     monkeypatch.setattr(guest, "call", lambda vm, m, p, body=None, *a: seen.update(body=body) or {"pid": 1})
     asyncio.run(desktop.vm_run_user("vm", ["cmd.exe"], as_="admin"))
     assert seen["body"]["as"] == "admin"
@@ -66,7 +66,7 @@ def test_run_user_passes_as_on_the_wire(monkeypatch):
 
 
 def test_uac_tool_is_registered():
-    from utm_mcp import server
+    from guestpilot import server
 
     assert "vm_uac" in {t.name for t in asyncio.run(server.mcp.list_tools())}
 
@@ -88,7 +88,7 @@ def test_uac_fallback_rejects_an_unknown_action_without_keys(keys, monkeypatch):
 
 @pytest.mark.parametrize("code", [403, 409])
 def test_run_user_surfaces_identity_and_session_errors(monkeypatch, code):
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("id1", vm, "started", "qemu"))
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("id1", vm, "started", "qemu"))
     helper_says(monkeypatch, guest.HelperError(f"helper {code}: not an administrator", code))
     with pytest.raises(guest.HelperError, match="not an administrator") as e:
         asyncio.run(desktop.vm_run_user("vm", ["cmd.exe"], as_="admin"))

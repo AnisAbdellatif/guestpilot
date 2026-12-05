@@ -149,11 +149,11 @@ mod tests {
             p(1, "small.exe", Some("PC\\bob"), Some(1 << 20)),
             p(
                 2,
-                "Utm-Helper.exe",
+                "Guestpilot-Agent.exe",
                 Some("NT AUTHORITY\\SYSTEM"),
                 Some(30 << 20),
             ),
-            p(3, "utm-helper.exe", None, None),
+            p(3, "guestpilot-agent.exe", None, None),
             p(4, "big.exe", Some("NT AUTHORITY\\SYSTEM"), Some(500 << 20)),
         ]
     }
@@ -165,7 +165,7 @@ mod tests {
             .map(|v| v["pid"].as_u64().unwrap())
             .collect();
         assert_eq!(all, [4, 2, 1, 3]);
-        let h = shape(sample(), "UTM-HELPER", "", None);
+        let h = shape(sample(), "GUESTPILOT-AGENT", "", None);
         assert_eq!(h.len(), 2);
         let s = shape(sample(), "", "system", None);
         assert_eq!(s.len(), 2);
@@ -174,10 +174,10 @@ mod tests {
 
     #[test]
     fn omits_nulls_and_scales_units() {
-        let v = &shape(sample(), "utm-helper.exe", "", None)[1];
+        let v = &shape(sample(), "guestpilot-agent.exe", "", None)[1];
         assert_eq!(
             v,
-            &json!({ "pid": 3, "ppid": 1, "name": "utm-helper.exe", "session": 1, "cpu_s": 2.5, "started": 100 })
+            &json!({ "pid": 3, "ppid": 1, "name": "guestpilot-agent.exe", "session": 1, "cpu_s": 2.5, "started": 100 })
         );
         let v = &shape(sample(), "big", "", Some(&HashMap::from([(4, 12.34)])))[0];
         assert_eq!(

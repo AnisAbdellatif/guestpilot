@@ -30,16 +30,16 @@ use crate::{auth, router, tls};
 
 const ADDR: &str = "0.0.0.0:47123";
 #[cfg(windows)]
-const TOKEN_PATH: &str = r"C:\ProgramData\utm-mcp\token";
+const TOKEN_PATH: &str = r"C:\ProgramData\guestpilot\token";
 #[cfg(target_os = "linux")]
-const TOKEN_PATH: &str = "/var/lib/utm-mcp/token";
+const TOKEN_PATH: &str = "/var/lib/guestpilot/token";
 
 const MAX_INFLIGHT: usize = 64;
 
 #[cfg(target_os = "macos")]
 pub(crate) fn token_path() -> String {
     format!(
-        "{}/Library/Application Support/utm-mcp/token",
+        "{}/Library/Application Support/guestpilot/token",
         std::env::var("HOME").unwrap_or_default()
     )
 }
@@ -110,7 +110,7 @@ pub fn run() {
     #[cfg(windows)]
     desktop_kit::display::set_dpi_aware();
     #[cfg(windows)]
-    let _instance = match single::acquire(w!("Global\\utm-helper")) {
+    let _instance = match single::acquire(w!("Global\\guestpilot-agent")) {
         single::Instance::First(h) => h,
         single::Instance::Running => return,
     };
@@ -360,7 +360,7 @@ mod tests {
             .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(cfg));
         let tcp = TcpStream::connect(addr).await.unwrap();
-        let name = rustls::pki_types::ServerName::try_from("utm-helper").unwrap();
+        let name = rustls::pki_types::ServerName::try_from("guestpilot-agent").unwrap();
         connector.connect(name, tcp).await.unwrap()
     }
 
@@ -396,7 +396,7 @@ mod tests {
         let mut s = tls_connect(addr).await;
         write_all(
             &mut s,
-            b"GET /info HTTP/1.1\r\nHost: utm-helper\r\nConnection: close\r\n\r\n",
+            b"GET /info HTTP/1.1\r\nHost: guestpilot-agent\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -406,7 +406,7 @@ mod tests {
         let mut s = tls_connect(addr).await;
         write_all(
             &mut s,
-            b"GET /info HTTP/1.1\r\nHost: utm-helper\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n",
+            b"GET /info HTTP/1.1\r\nHost: guestpilot-agent\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -426,7 +426,7 @@ mod tests {
         let mut s = tls_connect(addr).await;
         let pad = "a".repeat(20 * 1024);
         let req = format!(
-            "GET /info HTTP/1.1\r\nHost: utm-helper\r\nAuthorization: Bearer secret\r\nX-Pad: {pad}\r\nConnection: close\r\n\r\n"
+            "GET /info HTTP/1.1\r\nHost: guestpilot-agent\r\nAuthorization: Bearer secret\r\nX-Pad: {pad}\r\nConnection: close\r\n\r\n"
         );
         let _ = write_all(&mut s, req.as_bytes()).await;
         let res = tokio::time::timeout(Duration::from_secs(2), read_to_end(&mut s))
@@ -475,7 +475,7 @@ mod tests {
         let mut s = tls_connect(addr).await;
         write_all(
             &mut s,
-            b"GET /info HTTP/1.1\r\nHost: utm-helper\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n",
+            b"GET /info HTTP/1.1\r\nHost: guestpilot-agent\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();

@@ -16,11 +16,11 @@ from pathlib import Path
 from . import utm
 
 _LOCK = threading.Lock()
-_IDENTITY = "utm-mcp-helper"
+_IDENTITY = "guestpilot-agent"
 _OPENSSL = "/usr/bin/openssl"  # Homebrew OpenSSL 3 PKCS#12 output does not import into macOS keychains
 _CONF = (
     "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n"
-    "[dn]\nCN=utm-mcp-helper\n"
+    "[dn]\nCN=guestpilot-agent\n"
     "[ext]\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\nbasicConstraints=critical,CA:false\n"
 )
 

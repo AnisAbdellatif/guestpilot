@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from utm_mcp import guest, macsign, transfer, utm
+from guestpilot import guest, macsign, transfer, utm, vms
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CERT_PATH = FIXTURES / "helper-cert.pem"
@@ -88,7 +88,7 @@ def test_tls_pin_mismatch_re_reads_on_first_attempt_and_recovers(tls_server, mon
 def test_pin_fresh_does_not_rotate(monkeypatch, tmp_path):
     monkeypatch.setattr(utm, "STATE_DIR", tmp_path)
     guest._set_pin("uuid-1", FIXTURE_FP)
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("uuid-1", "vm1", "started", "qemu"))
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("uuid-1", "vm1", "started", "qemu"))
     monkeypatch.setattr(guest, "_read_secrets", lambda vm: ("tok1", FIXTURE_FP))
     monkeypatch.setattr(transfer, "guest_ipv4", lambda vm: "10.0.0.5")
     monkeypatch.setattr(guest, "_rotate", lambda vm: pytest.fail("must not rotate"))
@@ -111,7 +111,7 @@ def test_pin_missing_or_shared_rotates_once_and_pins_new_fp(monkeypatch, tmp_pat
     new_fp = "a" * 64
     secrets = iter([("tok-old", FIXTURE_FP), ("tok-new", new_fp)])
     rotations = []
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("uuid-1", "vm1", "started", "qemu"))
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("uuid-1", "vm1", "started", "qemu"))
     monkeypatch.setattr(guest, "_read_secrets", lambda vm: next(secrets))
     monkeypatch.setattr(guest, "_rotate", lambda vm: rotations.append(vm))
     monkeypatch.setattr(transfer, "guest_ipv4", lambda vm: "10.0.0.5")
@@ -133,7 +133,7 @@ def test_corrupt_pin_file_treated_as_empty_and_replaced(monkeypatch, tmp_path):
     new_fp = "b" * 64
     secrets = iter([("tok1", FIXTURE_FP), ("tok2", new_fp)])
     rotations = []
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("uuid-1", "vm1", "started", "qemu"))
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("uuid-1", "vm1", "started", "qemu"))
     monkeypatch.setattr(guest, "_read_secrets", lambda vm: next(secrets))
     monkeypatch.setattr(guest, "_rotate", lambda vm: rotations.append(vm))
     monkeypatch.setattr(transfer, "guest_ipv4", lambda vm: "10.0.0.5")
@@ -152,10 +152,10 @@ def test_install_pins_cert_without_rotating(monkeypatch, tmp_path, os_kind):
     monkeypatch.setattr(guest, "is_windows", lambda vm: os_kind == "windows")
     monkeypatch.setattr(guest, "binary", lambda name: exe)
     monkeypatch.setattr(macsign, "signed_copy", lambda src: src)
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("uuid-install", vm, "started", "apple" if os_kind == "macos" else "qemu"))
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("uuid-install", vm, "started", "apple" if os_kind == "macos" else "qemu"))
     monkeypatch.setattr(transfer, "guest_ipv4", lambda vm: "10.0.0.5")
     monkeypatch.setattr(transfer, "host_ip_facing", lambda ip: "10.0.0.1")
-    monkeypatch.setattr(transfer, "transfer", lambda *a, **k: 3)
+    monkeypatch.setattr(vms, "transfer", lambda *a, **k: 3)
     monkeypatch.setattr(guest, "_verify_binary", lambda *a, **k: None)
     monkeypatch.setattr(guest, "_await_helper", lambda vm, who: f"installed as {who}")
     monkeypatch.setattr(guest, "_rotate", lambda vm: pytest.fail("fresh install must not rotate"))
@@ -175,7 +175,7 @@ def test_install_pins_cert_without_rotating(monkeypatch, tmp_path, os_kind):
             return utm.ExecResult(0, "ok\n", "", False)
         return utm.ExecResult(0, "ok\n", "", False)
 
-    monkeypatch.setattr(utm, "execute", fake_exec)
+    monkeypatch.setattr(vms, "execute", fake_exec)
     out = guest.install_helper("vm-name")
     assert out.startswith("installed as ")
     assert json.loads((tmp_path / "helper-pins.json").read_text()) == {"uuid-install": FIXTURE_FP}
@@ -185,10 +185,10 @@ def test_uninstall_removes_only_that_vms_pin(monkeypatch, tmp_path):
     monkeypatch.setattr(utm, "STATE_DIR", tmp_path)
     guest._set_pin("uuid-1", "a" * 64)
     guest._set_pin("uuid-2", "b" * 64)
-    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("uuid-1", "vm1", "started", "qemu"))
+    monkeypatch.setattr(vms, "find", lambda vm: utm.Vm("uuid-1", "vm1", "started", "qemu"))
     monkeypatch.setattr(guest, "is_mac", lambda vm: False)
     monkeypatch.setattr(guest, "is_windows", lambda vm: False)
-    monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=60: utm.ExecResult(0, "ok\n", "", False))
+    monkeypatch.setattr(vms, "execute", lambda vm, argv, timeout=60: utm.ExecResult(0, "ok\n", "", False))
 
     assert guest.uninstall_helper("vm1").startswith("uninstalled")
     assert json.loads((tmp_path / "helper-pins.json").read_text()) == {"uuid-2": "b" * 64}
@@ -197,9 +197,9 @@ def test_uninstall_removes_only_that_vms_pin(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "os_kind, expected_tok_argv, expected_cert_argv",
     [
-        ("windows", ["cmd.exe", "/c", "type", r"C:\ProgramData\utm-mcp\token"], ["cmd.exe", "/c", "type", r"C:\ProgramData\utm-mcp\cert.pem"]),
-        ("linux", ["cat", "/var/lib/utm-mcp/token"], ["cat", "/var/lib/utm-mcp/cert.pem"]),
-        ("macos", ["sh", "-c", 'cat "$HOME/Library/Application Support/utm-mcp/token"'], ["sh", "-c", 'cat "$HOME/Library/Application Support/utm-mcp/cert.pem"']),
+        ("windows", ["cmd.exe", "/c", "type", r"C:\ProgramData\guestpilot\token"], ["cmd.exe", "/c", "type", r"C:\ProgramData\guestpilot\cert.pem"]),
+        ("linux", ["cat", "/var/lib/guestpilot/token"], ["cat", "/var/lib/guestpilot/cert.pem"]),
+        ("macos", ["sh", "-c", 'cat "$HOME/Library/Application Support/guestpilot/token"'], ["sh", "-c", 'cat "$HOME/Library/Application Support/guestpilot/cert.pem"']),
     ],
 )
 def test_read_secrets_per_os_argv_and_errors(monkeypatch, os_kind, expected_tok_argv, expected_cert_argv):
@@ -213,20 +213,20 @@ def test_read_secrets_per_os_argv_and_errors(monkeypatch, os_kind, expected_tok_
             return utm.ExecResult(0, "tok-secret\n", "", False)
         return utm.ExecResult(0, FIXTURE_CERT_PEM.replace("\n", "\r\n" if os_kind == "windows" else "\n"), "", False)
 
-    monkeypatch.setattr(utm, "execute", fake_exec)
+    monkeypatch.setattr(vms, "execute", fake_exec)
     tok, fp = guest._read_secrets("vm")
     assert (tok, fp) == ("tok-secret", FIXTURE_FP)
     assert seen == [expected_tok_argv, expected_cert_argv]
 
     # Missing token
-    monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=15: utm.ExecResult(1, "", "missing", False))
+    monkeypatch.setattr(vms, "execute", lambda vm, argv, timeout=15: utm.ExecResult(1, "", "missing", False))
     with pytest.raises(guest.HelperError, match="helper not installed"):
         guest._read_secrets("vm")
 
     # Missing or unparseable cert
     for bad_cert in ("", "not-a-cert", "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n"):
         monkeypatch.setattr(
-            utm,
+            vms,
             "execute",
             lambda vm, argv, timeout=15, c=bad_cert: utm.ExecResult(0, "tok-secret\n", "", False)
             if argv == expected_tok_argv
@@ -242,7 +242,7 @@ def test_rotate_runs_os_script_and_polls_until_fp_changes(monkeypatch, os_kind):
     monkeypatch.setattr(guest, "is_windows", lambda vm: os_kind == "windows")
     calls = []
     monkeypatch.setattr(
-        utm,
+        vms,
         "execute",
         lambda vm, argv, timeout=60: calls.append(argv) or utm.ExecResult(0, "ok\n", "", False),
     )
@@ -277,7 +277,7 @@ def test_rotate_runs_os_script_and_polls_until_fp_changes(monkeypatch, os_kind):
 def test_rotate_timeout_raises_helper_error(monkeypatch):
     monkeypatch.setattr(guest, "is_mac", lambda vm: False)
     monkeypatch.setattr(guest, "is_windows", lambda vm: False)
-    monkeypatch.setattr(utm, "execute", lambda vm, argv, timeout=60: utm.ExecResult(0, "ok\n", "", False))
+    monkeypatch.setattr(vms, "execute", lambda vm, argv, timeout=60: utm.ExecResult(0, "ok\n", "", False))
     monkeypatch.setattr(guest, "_read_secrets", lambda vm: ("tok1", "1" * 64))
     t = [0.0]
     monkeypatch.setattr(guest.time, "monotonic", lambda: t[0])
@@ -290,7 +290,7 @@ def test_rotate_timeout_raises_helper_error(monkeypatch):
 def test_macsign_developer_id_binary_returned_unchanged(monkeypatch, tmp_path):
     state = tmp_path / "state"
     monkeypatch.setattr(utm, "STATE_DIR", state)
-    src = tmp_path / "utm-helper-macos-arm64"
+    src = tmp_path / "guestpilot-agent-macos-arm64"
     src.write_bytes(b"macho")
     seen = []
 
@@ -307,7 +307,7 @@ def test_macsign_developer_id_binary_returned_unchanged(monkeypatch, tmp_path):
 def test_macsign_creates_identity_0600_password_and_hardened_runtime_copy(monkeypatch, tmp_path):
     state = tmp_path / "state"
     monkeypatch.setattr(utm, "STATE_DIR", state)
-    src = tmp_path / "utm-helper-macos-arm64"
+    src = tmp_path / "guestpilot-agent-macos-arm64"
     src.write_bytes(b"macho-payload")
     seen = []
 
@@ -343,7 +343,7 @@ def test_macsign_reuses_existing_identity_and_password(monkeypatch, tmp_path):
     state.mkdir(mode=0o700)
     (state / "sign.keychain-pass").write_text("existing-pw")
     monkeypatch.setattr(utm, "STATE_DIR", state)
-    src = tmp_path / "utm-helper-macos-x64"
+    src = tmp_path / "guestpilot-agent-macos-x64"
     src.write_bytes(b"macho")
     seen = []
 
@@ -352,7 +352,7 @@ def test_macsign_reuses_existing_identity_and_password(monkeypatch, tmp_path):
         if cmd[:2] == ["codesign", "-dvv"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="Signature=adhoc\n")
         if cmd[:2] == ["security", "find-identity"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout='  1) ABC "utm-mcp-helper"\n', stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout='  1) ABC "guestpilot-agent"\n', stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(macsign.subprocess, "run", fake_run)
@@ -369,14 +369,14 @@ def test_macsign_reuses_existing_identity_and_password(monkeypatch, tmp_path):
 def test_macsign_failure_raises_utm_error_and_removes_copy(monkeypatch, tmp_path):
     state = tmp_path / "state"
     monkeypatch.setattr(utm, "STATE_DIR", state)
-    src = tmp_path / "utm-helper-macos-arm64"
+    src = tmp_path / "guestpilot-agent-macos-arm64"
     src.write_bytes(b"macho")
 
     def fake_run(cmd, capture_output=True, text=True):
         if cmd[:2] == ["codesign", "-dvv"]:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="not signed")
         if cmd[:2] == ["security", "find-identity"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="1) ABC \"utm-mcp-helper\"\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="1) ABC \"guestpilot-agent\"\n", stderr="")
         if cmd[:2] == ["codesign", "--force"]:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="bad mach-o")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -384,4 +384,4 @@ def test_macsign_failure_raises_utm_error_and_removes_copy(monkeypatch, tmp_path
     monkeypatch.setattr(macsign.subprocess, "run", fake_run)
     with pytest.raises(utm.UtmError, match="host-side signing failed: codesign: bad mach-o"):
         macsign.signed_copy(src)
-    assert [p for p in state.iterdir() if p.name.startswith("utm-helper-macos-arm64")] == []
+    assert [p for p in state.iterdir() if p.name.startswith("guestpilot-agent-macos-arm64")] == []

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Generates src/utm_mcp/layouts.json: per keyboard layout, the QEMU key combos that type each
+"""Generates src/guestpilot/layouts.json: per keyboard layout, the QEMU key combos that type each
 character. Adapted from cometdesk's scripts/gen-layouts.py.
 
 Source: Unicode CLDR release-43 Windows keyboard data (Unicode License v3, see
-src/utm_mcp/CLDR-LICENSE). xkb's standard layouts match these for the keys we type, so they
+src/guestpilot/CLDR-LICENSE). xkb's standard layouts match these for the keys we type, so they
 also serve Linux guests. Dead-key characters get a following Space; characters that only exist
 as dead-key compositions (e.g. â = ^ then a) get both strokes.
 
@@ -20,7 +20,7 @@ TAG = "release-43"
 BASE = f"https://raw.githubusercontent.com/unicode-org/cldr/{TAG}"
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 CACHE = os.path.join(ROOT, ".cldr-cache")
-OUT = os.path.join(ROOT, "src", "utm_mcp")
+OUT = os.path.join(ROOT, "src", "guestpilot")
 
 # Our layout name -> CLDR locale of the standard Windows layout.
 LAYOUTS = {

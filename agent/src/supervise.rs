@@ -90,7 +90,7 @@ fn stop(p: &mut Proc) {
 
 pub fn run() {
     #[cfg(windows)]
-    let _instance = match single::acquire(w!("Global\\utm-helper-supervisor")) {
+    let _instance = match single::acquire(w!("Global\\guestpilot-agent-supervisor")) {
         single::Instance::First(h) => h,
         single::Instance::Running => return,
     };

@@ -39,11 +39,11 @@ fn generate_and_save(dir: &Path) -> io::Result<Arc<ServerConfig>> {
     fs::create_dir_all(dir)?;
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(io::Error::other)?;
     let mut params =
-        CertificateParams::new(vec!["utm-helper".to_string()]).map_err(io::Error::other)?;
+        CertificateParams::new(vec!["guestpilot-agent".to_string()]).map_err(io::Error::other)?;
     params.distinguished_name = DistinguishedName::new();
     params
         .distinguished_name
-        .push(DnType::CommonName, "utm-helper");
+        .push(DnType::CommonName, "guestpilot-agent");
     let cert = params.self_signed(&key_pair).map_err(io::Error::other)?;
 
     let key_pem = key_pair.serialize_pem();
