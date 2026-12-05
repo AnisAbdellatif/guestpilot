@@ -125,8 +125,8 @@ The QMP and QEMUHelper-container findings come from
 ## libvirt (local or remote)
 
 Verified live on a libvirt host (ts-homeserver, local `qemu:///system`) against a Debian 13 desktop guest: list/exec/snapshots,
-helper install, X11 windows, screenshots, `/paste`, jobs, AT-SPI (`vm_ui_tree`/`vm_ui_act`) and push/pull. The `qemu+ssh://` forward path
-is tested with fakes only. `scripts/deskbox-vm.sh create` (run on the libvirt host) builds that guest: the deskbox image's toolchain plus
+helper install, X11 windows, screenshots, `/paste`, jobs, AT-SPI (`vm_ui_tree`/`vm_ui_act`) and push/pull. The remote path (`UTM_MCP_LIBVIRT=qemu+ssh://ts-homeserver/system`, `virsh` and the helper's `ssh -L` forward from the Mac) is verified
+the same way, helper install included. `scripts/deskbox-vm.sh create` (run on the libvirt host) builds that guest: the deskbox image's toolchain plus
 a desktop and the guest agent, snapshotted as `provisioned`. Guests need the full Debian kernel, not the cloud one: it has no DRM, so there is no X.
 
 Set `UTM_MCP_LIBVIRT` to one or more comma-separated libvirt URIs; their VMs then appear in `vm_list`
