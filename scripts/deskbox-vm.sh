@@ -6,35 +6,119 @@
 # Env: DESKBOX_VM_NAME (deskbox-vm), DESKBOX_VM_RAM_MB (6144), DESKBOX_VM_CPUS (4), DESKBOX_VM_DISK_GB (60),
 #      DESKBOX_IMAGE (deskbox:latest, the toolchain source). Needs docker, virsh, virt-install, curl and KVM.
 set -euo pipefail
-NAME=${DESKBOX_VM_NAME:-deskbox-vm}
+NAME=${DESKBOX_VM_NAME-deskbox-vm}
+# Validate before touching paths or libvirt, including an explicitly empty name.
+[[ "$NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || { printf 'invalid DESKBOX_VM_NAME\n' >&2; exit 1; }
 RAM=${DESKBOX_VM_RAM_MB:-6144}; CPUS=${DESKBOX_VM_CPUS:-4}; DISK=${DESKBOX_VM_DISK_GB:-60}
 IMAGE=${DESKBOX_IMAGE:-deskbox:latest}
 URL=https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
-KEY=$HOME/.ssh/$NAME
 WORK=$HOME/vm/$NAME
-export LIBVIRT_DEFAULT_URI=qemu:///system
+KEY=$WORK/id_ed25519
+export LIBVIRT_DEFAULT_URI=qemu:///system LC_ALL=C
+umask 077
 
+fail() { printf '%s; state kept at %s. Inspect libvirt resources manually; do not adopt legacy resources.\n' "$*" "$WORK" >&2; exit 1; }
 ssh_vm() { ssh -i "$KEY" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$WORK/known_hosts" -o BatchMode=yes dev@"$IP" "$@"; }
 
+inventory() {
+  domains=$(virsh list --all --name) || fail 'cannot list domains'
+  uuids=$(virsh list --all --uuid) || fail 'cannot list domain UUIDs'
+  volumes=$(virsh vol-list --pool default --name) || fail 'cannot list volumes'
+}
+contains() { [[ $'\n'$1$'\n' == *$'\n'"$2"$'\n'* ]]; }
+plain_file() { [ -f "$1" ] && [ ! -L "$1" ] && [ -O "$1" ]; }
+volume_identity() {
+  volume_key=$(virsh vol-key "$1" --pool default) || fail "cannot identify volume $1"
+  volume_path=$(virsh vol-path "$1" --pool default) || fail "cannot locate volume $1"
+  [ -f "$volume_path" ] && [ ! -L "$volume_path" ] || fail "not a regular volume: $volume_path"
+  # Keys in directory pools are reusable paths; also pin the underlying file identity.
+  volume_stat=$(stat -Lc '%d:%i:%W' "$volume_path") || fail "cannot stat volume $1"
+}
+record_volume() {
+  volume_identity "$2"
+  printf '%s\n%s\n%s\n' "$2" "$volume_key" "$volume_stat" >"$WORK/$1.volume"
+  rm "$WORK/$1.pending"
+}
+check_volume() {
+  local slot=$1 expected=$2 recorded key identity extra
+  if [ -e "$WORK/$slot.pending" ] || [ -L "$WORK/$slot.pending" ]; then
+    plain_file "$WORK/$slot.pending" || fail "invalid acquisition marker $slot"
+    contains "$volumes" "$expected" && fail "uncertain acquisition of $expected"
+  fi
+  if [ -e "$WORK/$slot.volume" ] || [ -L "$WORK/$slot.volume" ]; then
+    plain_file "$WORK/$slot.volume" || fail "invalid volume marker $slot"
+    { IFS= read -r recorded && IFS= read -r key && IFS= read -r identity && ! IFS= read -r extra; } <"$WORK/$slot.volume" || fail "invalid volume record $slot"
+    [ "$recorded" = "$expected" ] && [ -n "$key" ] && [ -n "$identity" ] || fail "invalid volume identity $slot"
+    if contains "$volumes" "$expected"; then
+      volume_identity "$expected"
+      [ "$volume_key" = "$key" ] && [ "$volume_stat" = "$identity" ] || fail "changed volume $expected"
+    fi
+  elif contains "$volumes" "$expected"; then
+    fail "unowned volume $expected"
+  fi
+}
+check_domain() {
+  domain_present=false
+  if [ -e "$WORK/domain.uuid" ] || [ -L "$WORK/domain.uuid" ]; then
+    plain_file "$WORK/domain.uuid" || fail 'invalid domain marker'
+    UUID=$(<"$WORK/domain.uuid")
+    [[ "$UUID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || fail 'invalid domain UUID'
+    if contains "$domains" "$NAME"; then
+      current=$(virsh domuuid "$NAME") || fail 'cannot verify domain UUID'
+      [ "$current" = "$UUID" ] || fail 'changed domain UUID'
+      domain_present=true
+    elif contains "$uuids" "$UUID"; then
+      fail 'owned domain was renamed'
+    fi
+  elif contains "$domains" "$NAME"; then
+    fail "unowned domain $NAME"
+  fi
+}
+
 destroy() {
-  virsh destroy "$NAME" 2>/dev/null || true
-  virsh undefine "$NAME" --snapshots-metadata --nvram 2>/dev/null || true
-  for v in "$NAME.qcow2" "$NAME-base.qcow2"; do virsh vol-delete "$v" --pool default 2>/dev/null || true; done
-  rm -rf "$WORK" "$KEY" "$KEY.pub"
+  [ -d "$HOME/vm" ] && [ ! -L "$HOME/vm" ] && [ -d "$WORK" ] && [ ! -L "$WORK" ] && [ -O "$WORK" ] || fail 'not a private work directory'
+  [ "$(stat -c %a "$WORK")" = 700 ] || fail 'work directory must have mode 700'
+  plain_file "$WORK/owner" && [ "$(<"$WORK/owner")" = "guestpilot-deskbox-v1 $NAME" ] || fail 'unmarked or legacy work directory'
+  inventory
+  # Verify every resource before making any destructive call.
+  check_domain
+  check_volume base "$NAME-base.qcow2"
+  check_volume disk "$NAME.qcow2"
+  if "$domain_present"; then
+    state=$(virsh domstate "$UUID") || fail 'cannot read domain state'
+    if [ "$state" != 'shut off' ]; then virsh destroy "$UUID" || fail 'domain destroy failed'; fi
+    virsh undefine "$UUID" --snapshots-metadata --nvram || fail 'domain undefine failed'
+  fi
+  for slot in disk base; do
+    if [ "$slot" = disk ]; then v=$NAME.qcow2; else v=$NAME-base.qcow2; fi
+    if contains "$volumes" "$v"; then
+      check_volume "$slot" "$v"
+      virsh vol-delete "$volume_key" --pool default || fail "volume delete failed: $v"
+    fi
+  done
+  rm -rf -- "$WORK"
 }
 
 create() {
-  virsh dominfo "$NAME" >/dev/null 2>&1 && { echo "$NAME exists; run destroy first" >&2; exit 1; }
-  mkdir -p "$WORK"
-  [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N "" -f "$KEY"
-  [ -f "$WORK/base.qcow2" ] || curl -fL --retry 3 -o "$WORK/base.qcow2" "$URL"
+  inventory
+  contains "$domains" "$NAME" && fail "domain $NAME exists"
+  for v in "$NAME.qcow2" "$NAME-base.qcow2"; do contains "$volumes" "$v" && fail "volume $v exists"; done
+  [ ! -L "$HOME/vm" ] || fail 'vm parent is a symlink'
+  mkdir -p "$HOME/vm"
+  mkdir -m 700 "$WORK" || fail 'work directory already exists or cannot be created'
+  printf 'guestpilot-deskbox-v1 %s\n' "$NAME" >"$WORK/owner"
+  ssh-keygen -q -t ed25519 -N "" -f "$KEY"
+  curl -fL --retry 3 -o "$WORK/base.qcow2" "$URL"
 
-  # the pool dir is root-owned: upload the base as a volume, then make the disk an overlay on it
   size=$(stat -c %s "$WORK/base.qcow2")
+  : >"$WORK/base.pending"
   virsh vol-create-as default "$NAME-base.qcow2" "$size" --format qcow2 >/dev/null
+  record_volume base "$NAME-base.qcow2"
   virsh vol-upload "$NAME-base.qcow2" "$WORK/base.qcow2" --pool default
+  : >"$WORK/disk.pending"
   virsh vol-create-as default "$NAME.qcow2" "${DISK}G" --format qcow2 \
     --backing-vol "$NAME-base.qcow2" --backing-vol-format qcow2 >/dev/null
+  record_volume disk "$NAME.qcow2"
 
   cat >"$WORK/user-data" <<EOF
 #cloud-config
@@ -107,7 +191,11 @@ runcmd:
 EOF
   printf 'instance-id: %s\nlocal-hostname: %s\n' "$NAME" "$NAME" >"$WORK/meta-data"
 
-  virt-install --name "$NAME" --memory "$RAM" --vcpus "$CPUS" --cpu host-passthrough --import --osinfo debian13 \
+  # Reserve a random identity before virt-install: even a partially defined domain stays identifiable.
+  IFS= read -r UUID </proc/sys/kernel/random/uuid
+  contains "$uuids" "$UUID" && fail 'generated UUID already exists'
+  printf '%s\n' "$UUID" >"$WORK/domain.uuid"
+  virt-install --name "$NAME" --uuid "$UUID" --memory "$RAM" --vcpus "$CPUS" --cpu host-passthrough --import --osinfo debian13 \
     --disk vol=default/"$NAME.qcow2",bus=virtio --network network=default,model=virtio \
     --graphics vnc,listen=127.0.0.1 --video virtio --channel unix,target_type=virtio,name=org.qemu.guest_agent.0 \
     --cloud-init user-data="$WORK/user-data",meta-data="$WORK/meta-data" --noautoconsole
