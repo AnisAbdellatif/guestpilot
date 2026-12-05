@@ -17,7 +17,7 @@ mcp = MCPServer(
         "session on Windows; root with the user's desktop env on Linux). "
         "Then prefer, over keystrokes and pixel clicks: vm_run_user (start GUI apps; as_=\"admin\" "
         "starts them elevated with no prompt), vm_windows / vm_window, vm_ui_tree and vm_ui_act "
-        "(Windows only: read and drive controls by name through UI Automation, elevated windows included), "
+        "(read and drive controls by name: UI Automation on Windows, elevated windows included; AT-SPI on Linux), "
         "vm_wait (instead of sleeping; for_=\"uac\" waits for a UAC prompt, Windows only), vm_uac (Windows only: inspect / allow "
         "/ deny a UAC prompt; to test the real flow start the program with Start-Process -Verb RunAs "
         "as the user, then vm_uac), vm_clipboard / vm_paste, and vm_screenshot (hwnd= for one window, "
@@ -60,6 +60,7 @@ async def vm_start(vm: str, wait_for_agent: bool = True, timeout: int = 180) -> 
     """Starts (or resumes) a VM by name or UUID. With wait_for_agent, returns once the guest
     agent answers, i.e. once vm_exec will work."""
     await _run(vms.start, vm)
+    guest.forget((await _run(vms.find, vm)).id)
     if not wait_for_agent:
         return "started"
     deadline = time.monotonic() + timeout
@@ -77,6 +78,7 @@ async def vm_start(vm: str, wait_for_agent: bool = True, timeout: int = 180) -> 
 async def vm_stop(vm: str, method: str = "request") -> str:
     """Stops a VM. method: request (guest shutdown), force (power off), kill (kill QEMU)."""
     await _run(vms.stop, vm, method)
+    guest.forget((await _run(vms.find, vm)).id)
     return "stop sent"
 
 
@@ -102,8 +104,10 @@ async def _push_pull(verb: str, vm: str, local: Path, guest_path: str, upload: b
 
 @mcp.tool()
 async def vm_push(vm: str, local_path: str, guest_path: str) -> str:
-    """Copies a host file into the guest (UTM: over HTTP on the VM network, needs curl in the guest, built into Windows 10+;
-    libvirt: through the guest agent, slow for large files). guest_path is the full destination file path."""
+    """Copies a host file into the guest (UTM: over HTTP on the VM network, needs curl in the guest, built
+    into Windows 10+; libvirt: through the guest agent, slow for large files). guest_path is the full destination file path. Guest-side curl runs
+    via the guest agent (SYSTEM on Windows, root dropping privileges to the path owner on Linux),
+    so avoid pushing through lower-trust directories."""
     local = Path(local_path).expanduser()
     if not local.is_file():
         raise vms.VmError(f"{local} is not a file")
@@ -112,7 +116,9 @@ async def vm_push(vm: str, local_path: str, guest_path: str) -> str:
 
 @mcp.tool()
 async def vm_pull(vm: str, guest_path: str, local_path: str) -> str:
-    """Copies a guest file to the host (same mechanism as vm_push)."""
+    """Copies a guest file to the host (same mechanism as vm_push: guest-side curl runs via the
+    guest agent as SYSTEM on Windows or root dropping privileges to the path owner on Linux, so
+    avoid pulling through lower-trust directories)."""
     local = Path(local_path).expanduser()
     local.parent.mkdir(parents=True, exist_ok=True)
     return await _push_pull("pulled", vm, local, guest_path, upload=True)
@@ -180,16 +186,22 @@ async def vm_layout(vm: str) -> str:
 
 @mcp.tool()
 async def vm_paste(vm: str, text: str) -> str:
-    """Puts text (any Unicode, any length) on the logged-in user's clipboard and presses Ctrl+V
-    in the focused window. Windows and Linux (X11) guests, needs vm_helper_install once."""
+    """Puts text (any Unicode, any length) on the logged-in user's clipboard and presses
+    Ctrl+V / Cmd+V in the focused window in one helper call; works on Windows, Linux (X11) and
+    macOS guests (needs vm_helper_install once)."""
     v = await _run(vms.find, vm)
-    await _run(guest.set_clipboard, v.id, text)
-    if await _run(guest.is_mac, v.id):
-        await _run(guest.call, v.id, "POST", "/input", {"action": "key", "combos": ["cmd-v"]})
-        return f"pasted {len(text)} characters"
-    layout, _ = await _run(guest.layout, v.id)
-    await _run(qmp.send_keys, v.id, ["ctrl-" + keys.combos_for("v", layout)[0]])
-    return f"pasted {len(text)} characters"
+    try:
+        r = await _run(guest.call, v.id, "POST", "/paste", {"text": text})
+    except guest.HelperError as e:
+        if e.code == 404:
+            raise vms.VmError(
+                "the guest helper is too old for vm_paste: run vm_helper_install"
+            ) from e
+        raise
+    msg = f"pasted {len(text)} characters"
+    if r.get("clipboard_changed"):
+        msg += " (warning: the clipboard changed right after the paste; check the result)"
+    return msg
 
 
 @mcp.tool()
@@ -216,8 +228,9 @@ async def vm_helper_install(vm: str) -> str:
 
 @mcp.tool()
 async def vm_helper_uninstall(vm: str) -> str:
-    """Removes the helper from a Windows or Linux guest: stops it, deletes the scheduled task / systemd
-    unit and the firewall rule vm_helper_install made, and the helper's folder (binary and token)."""
+    """Removes the helper from a Windows, Linux or macOS guest: stops it, deletes the scheduled
+    task / systemd unit / LaunchAgent and the firewall rule vm_helper_install made, and removes
+    the helper's files (binary, token, cert, and on macOS the jobs folder)."""
     return await _run(guest.uninstall_helper, (await _run(vms.find, vm)).id)
 
 
@@ -251,23 +264,25 @@ async def vm_snapshot(vm: str, action: str, name: str = "") -> str:
     """Snapshots: action list | create | restore | delete. A running QEMU VM is saved with its
     running state. delete has no confirmation."""
     out = await _run(vms.snapshots, vm, action, name)
+    if action == "restore":
+        guest.forget((await _run(vms.find, vm)).id)
     return out or ("no snapshots" if action == "list" else "done")
 
 
 @mcp.tool()
 async def vm_enable_qmp(vm: str) -> str:
-    """Adds the loopback QMP argument that screenshots and input need. The VM must be stopped;
-    start it again afterwards."""
+    """Configures the private unix-socket QMP argument that screenshots and input need (replaces
+    older TCP QMP arguments). The VM must be stopped; start or restart it afterwards."""
     v = await _run(vms.find, vm)
     if not vms.backend_of(v).qmp_needs_setup:
         return "QMP is built in for libvirt VMs; nothing to do"
-    arg = qmp.qemu_arg(v.id)
     if v.backend != "qemu":
         raise vms.VmError("QMP needs a QEMU-backend VM; Apple Virtualization VMs have no QEMU monitor")
+    arg = qmp.qemu_arg(v.id)
     if v.status != "stopped":
         raise vms.VmError(f"stop the VM first (it is {v.status}); UTM only edits stopped VMs. Argument: {arg}")
-    added = await _run(utm.add_qemu_arg, vm, arg)
-    return f"{'added' if added else 'already present'}: {arg}"
+    result = await _run(utm.set_qmp_arg, vm, arg)
+    return f"{result}: {arg}"
 
 
 for _tool in desktop.TOOLS + ops.TOOLS:

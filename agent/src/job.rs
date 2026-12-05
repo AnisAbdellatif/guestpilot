@@ -26,7 +26,8 @@ use serde_json::{json, Value};
 
 use crate::api::{bad, fail, ApiErr, Res};
 use crate::jobfiles::{
-    new_log, path, prune, pump, put, put_err, read_err, read_exit, take, write_exit, Log, DIR,
+    ensure_dir, new_log, path, prune, pump, put, put_err, read_err, read_exit, take, write_exit,
+    Log, DIR,
 };
 use crate::joblog::{self, LOG_CAP};
 use crate::{check, run};
@@ -76,7 +77,7 @@ pub fn start(r: StartReq) -> Res<Value> {
     // fail fast with 403 / 409 before a runner is started
     let tok = session_token(who)?;
     drop(tok);
-    fs::create_dir_all(DIR).map_err(|e| fail(format!("cannot create the jobs folder: {e}")))?;
+    ensure_dir()?;
     prune();
     // the id is reserved by the empty log file; the runner appends to it
     let (id, _) = new_log()?;
@@ -107,7 +108,7 @@ fn session_token(who: Who) -> Res<token::OwnedHandle> {
 
 #[cfg(unix)]
 fn session_token(who: Who) -> Res<token::Identity> {
-    token::for_session(who).map_err(check::token_err)
+    run::identity(who)
 }
 
 /// Starts `current_exe --job <id>` detached from this process.

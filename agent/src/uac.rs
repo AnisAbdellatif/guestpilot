@@ -30,7 +30,8 @@ fn screenshot() -> Res<String> {
 
 pub fn uac(r: UacReq) -> Res<Value> {
     let allow = check::uac_action(&r.action)?;
-    let dialog = uac::wait_for_prompt(Duration::from_millis(r.timeout_ms))
+    let timeout = check::timeout_ms(r.timeout_ms, 120_000)?;
+    let dialog = uac::wait_for_prompt(Duration::from_millis(timeout))
         .ok_or_else(|| ApiErr::msg(404, "no UAC prompt"))?;
     let ui = Ui::new()?;
     let Some(allow) = allow else {

@@ -1,11 +1,12 @@
-"""QEMU monitor (QMP) over loopback TCP: screenshots, keyboard and mouse.
+"""QEMU monitor (QMP) over a private unix socket: screenshots, keyboard and mouse.
 
 UTM tunnels its own QMP connection through SPICE, which outside clients can't share, so each
-VM gets an extra `-qmp tcp:127.0.0.1:<port>,server,nowait` argument (see `qemu_arg`). UTM's
-sandbox refuses unix sockets outside its container; loopback TCP works and stays local.
-QMP has no authentication: never bind it to anything but 127.0.0.1.
+VM gets an extra `-qmp unix:<path>,server,nowait` argument (see `qemu_arg`). QMP has no
+authentication: placing the socket inside QEMUHelper's 0700 app container satisfies QEMU's
+sandbox and isolates it from other local users; every session also checks `query-uuid`.
 """
 
+import hashlib
 import json
 import socket
 import time
@@ -15,8 +16,9 @@ from pathlib import Path
 
 from . import vms
 
-PORT_BASE = 4700
-PORT_RANGE = 200
+# QEMU runs sandboxed in the QEMUHelper XPC service and may only create files in its own
+# 0700 container (protected by macOS app-container rules).
+SOCK_DIR = Path.home() / "Library/Containers/com.utmapp.QEMUHelper/Data/tmp"
 # QEMU runs in the QEMUHelper XPC service and may only write inside its own container.
 EXCHANGE = Path.home() / "Library/Containers/com.utmapp.QEMUHelper/Data/Documents/guestpilot"
 # QEMU applies keys at ~50 ms per combo on a TCG guest; the QMP reply comes before that.
@@ -30,13 +32,21 @@ class QmpError(RuntimeError):
     pass
 
 
-def port(vm_id: str) -> int:
-    """Deterministic per-VM port, keyed on the UUID so renaming a VM doesn't move it."""
-    return PORT_BASE + zlib.crc32(vm_id.encode()) % PORT_RANGE
+def sock_path(vm_id: str) -> Path:
+    """Deterministic per-VM unix socket path inside QEMUHelper's private container."""
+    path = SOCK_DIR / f"q{hashlib.sha256(vm_id.lower().encode()).hexdigest()[:16]}.sock"
+    raw = str(path)
+    if any(ch.isspace() or ch == "," for ch in raw):
+        raise QmpError(f"QMP socket path {raw!r} contains whitespace or ',' (unsupported by QEMU option syntax)")
+    if len(raw.encode()) > 103:
+        raise QmpError(
+            f"QMP socket path {raw!r} exceeds macOS sun_path limit of 103 bytes (home path too long)"
+        )
+    return path
 
 
 def qemu_arg(vm_id: str) -> str:
-    return f"-qmp tcp:127.0.0.1:{port(vm_id)},server,nowait"
+    return f"-qmp unix:{sock_path(vm_id)},server,nowait"
 
 
 def execute(vm_id: str, command: str, arguments: dict | None = None) -> object:
@@ -50,33 +60,51 @@ def run(vm_id: str, commands: list[tuple[str, dict]]) -> object:
 
 
 def _socket_run(vm_id: str, commands: list[tuple[str, dict]], timeout: float = 15) -> object:
-    """UTM's transport: one loopback TCP session (QEMU serves one client at a time)."""
+    """UTM's transport: one session on the VM's private unix socket (QEMU serves one client at a time)."""
+    path = sock_path(vm_id)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
     try:
-        sock = socket.create_connection(("127.0.0.1", port(vm_id)), timeout=timeout)
+        sock.connect(str(path))
     except OSError as e:
+        sock.close()
         raise QmpError(
-            f"QMP not reachable on 127.0.0.1:{port(vm_id)} ({e}). Run vm_enable_qmp, then restart the VM."
+            f"QMP not reachable at {path} ({e}). Run vm_enable_qmp (it moves QMP to a private socket), then restart the VM."
         ) from e
     reply = None
     with sock, sock.makefile("rw", encoding="utf-8") as f:
         _read_reply(f)  # greeting
-        for name, args in [("qmp_capabilities", {}), *commands]:
+        for name, args in [("qmp_capabilities", {}), ("query-uuid", {}), *commands]:
             f.write(json.dumps({"execute": name, "arguments": args}) + "\n")
             f.flush()
             reply = _read_reply(f)
+            if name == "query-uuid":
+                got = reply.get("UUID") if isinstance(reply, dict) else None
+                if not isinstance(got, str) or got.lower() != vm_id.lower():
+                    raise QmpError(f"QMP socket answers for VM {got}, expected {vm_id}; refusing to send input")
     return reply
 
 
 def _read_reply(f) -> object:
     while True:
-        line = f.readline()
+        line = f.readline(1 << 20)
         if not line:
             raise QmpError("QMP connection closed")
-        msg = json.loads(line)
-        if "error" in msg:
-            raise QmpError(f"{msg['error'].get('class')}: {msg['error'].get('desc')}")
-        if "return" in msg or "QMP" in msg:
-            return msg.get("return")
+        if not line.endswith("\n"):
+            raise QmpError("QMP reply line too large")
+        try:
+            msg = json.loads(line)
+            if not isinstance(msg, dict):
+                raise QmpError(f"invalid QMP reply: expected object, got {type(msg).__name__}")
+            if "error" in msg:
+                err = msg["error"]
+                if not isinstance(err, dict):
+                    raise QmpError(f"invalid QMP error: {err!r}")
+                raise QmpError(f"{err.get('class')}: {err.get('desc')}")
+            if "return" in msg or "QMP" in msg:
+                return msg.get("return")
+        except (ValueError, TypeError, AttributeError) as e:
+            raise QmpError(f"invalid QMP reply: {e}") from e
         # anything else is an asynchronous event: skip it
 
 

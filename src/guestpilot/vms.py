@@ -46,7 +46,7 @@ class Backend(Protocol):
     def start(self, vm: Vm) -> None: ...
     def stop(self, vm: Vm, method: str) -> None: ...
     def ips(self, vm: Vm) -> list[str]: ...
-    def execute(self, vm: Vm, argv: list[str], timeout: float) -> ExecResult: ...
+    def execute(self, vm: Vm, argv: list[str], timeout: float, input: str | None = None) -> ExecResult: ...
     def snapshots(self, vm: Vm, action: str, name: str) -> str: ...
     def qmp(self, vm: Vm, commands: list[tuple[str, dict]]) -> object: ...
     def screenshot_ppm(self, vm: Vm) -> bytes: ...
@@ -66,7 +66,7 @@ def backends() -> list[Backend]:
         found: list[Backend] = []
         if sys.platform == "darwin" and Path("/Applications/UTM.app").exists():
             found.append(utm.UtmBackend())
-        found += [libvirt.LibvirtBackend(u.strip()) for u in env("LIBVIRT") or "".split(",") if u.strip()]
+        found += [libvirt.LibvirtBackend(u.strip()) for u in (env("LIBVIRT") or "").split(",") if u.strip()]
         _BACKENDS = found
     return _BACKENDS
 
@@ -130,12 +130,12 @@ def ips(vm: str) -> list[str]:
     return backend_of(v).ips(v)
 
 
-def execute(vm: str, argv: list[str], timeout: float = 60) -> ExecResult:
-    """Runs argv[0] with argv[1:] in the guest (as the guest agent's user) and waits for it."""
+def execute(vm: str, argv: list[str], timeout: float = 60, input: str | None = None) -> ExecResult:
+    """Runs argv[0] with argv[1:] in the guest (as the guest agent's user) and waits for it; `input` goes to stdin."""
     if not argv:
         raise VmError("argv must name an executable")
     v = find(vm)
-    return backend_of(v).execute(v, argv, timeout)
+    return backend_of(v).execute(v, argv, timeout, input)
 
 
 def snapshots(vm: str, action: str, name: str = "") -> str:

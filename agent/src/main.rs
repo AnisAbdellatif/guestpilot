@@ -23,6 +23,8 @@ mod job;
 #[cfg(any(windows, unix, test))]
 mod jobfiles;
 mod joblog;
+#[cfg(any(windows, unix))]
+mod paste;
 mod ps;
 #[cfg(any(windows, unix))]
 mod router;
@@ -32,8 +34,12 @@ mod run;
 mod server;
 #[cfg(any(windows, unix))]
 mod shot;
+#[cfg(any(windows, test))]
+mod single;
 #[cfg(any(windows, target_os = "linux"))]
 mod supervise;
+#[cfg(any(windows, unix))]
+mod tls;
 #[cfg(windows)]
 mod uac;
 #[cfg(any(windows, unix))]

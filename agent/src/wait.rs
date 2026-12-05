@@ -17,6 +17,7 @@ use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCES
 #[cfg(unix)]
 use crate::api::ApiErr;
 use crate::api::{bad, Res};
+use crate::check;
 use crate::wins::window_json;
 
 const POLL: Duration = Duration::from_millis(200);
@@ -93,6 +94,8 @@ fn process_gone(pid: u32) -> bool {
 }
 
 pub fn wait(r: WaitReq) -> Res<Value> {
+    let timeout = check::timeout_ms(r.timeout_ms, 3_600_000)?;
+    let settle = check::timeout_ms(r.settle_ms, 600_000)?;
     if matches!(r.what.as_str(), "window" | "window_gone" | "foreground")
         && r.title.is_none()
         && r.process.is_none()
@@ -122,7 +125,7 @@ pub fn wait(r: WaitReq) -> Res<Value> {
         return Err(ApiErr::msg(422, "waiting for UAC needs Windows"));
     }
     let start = Instant::now();
-    let deadline = start + Duration::from_millis(r.timeout_ms);
+    let deadline = start + Duration::from_millis(timeout);
     let first = if r.what == "screen_change" {
         thumb()?
     } else {
@@ -151,8 +154,7 @@ pub fn wait(r: WaitReq) -> Res<Value> {
                     stable_since = Instant::now();
                 }
                 prev = now;
-                (changed && stable_since.elapsed() >= Duration::from_millis(r.settle_ms))
-                    .then_some(None)
+                (changed && stable_since.elapsed() >= Duration::from_millis(settle)).then_some(None)
             }
         };
         if let Some(window) = found {

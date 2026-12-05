@@ -4,7 +4,7 @@ use desktop_kit::uia::{self, Act, ActError, Query, Ui};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::api::{bad, fail, ApiErr, Res};
+use crate::api::{fail, ApiErr, Res};
 use crate::check::{self, UiAct};
 
 fn default_depth() -> u32 {
@@ -24,11 +24,9 @@ pub struct TreeReq {
 }
 
 pub fn tree(r: TreeReq) -> Res<Value> {
-    if r.max_nodes == 0 {
-        return Err(bad("max_nodes must be at least 1"));
-    }
+    let (max_depth, max_nodes) = check::ui_tree(r.max_depth, r.max_nodes)?;
     let ui = Ui::new()?;
-    let node = uia::tree(&ui, r.hwnd, r.max_depth, r.max_nodes)?;
+    let node = uia::tree(&ui, r.hwnd, max_depth, max_nodes)?;
     serde_json::to_value(node).map_err(fail)
 }
 

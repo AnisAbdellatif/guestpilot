@@ -68,7 +68,8 @@ class LibvirtBackend:
 
     def _batch(self, lines: list[str]) -> list[object]:
         """Several agent commands in one virsh process (stdin), one reply line each, in order."""
-        out = [x for x in self._virsh(input="\n".join(lines) + "\n", timeout=600).splitlines() if x.strip()]
+        # virsh reading stdin echoes "virsh # <command>" per line (even without a tty); replies are the lines starting with '{'
+        out = [x for x in self._virsh(input="\n".join(lines) + "\n", timeout=600).splitlines() if x.startswith("{")]
         if len(out) != len(lines):
             raise VmError(f"the guest agent answered {len(out)} of {len(lines)} commands")
         return [_reply(x) for x in out]
@@ -102,8 +103,9 @@ class LibvirtBackend:
                     found.append(ip)
         return found
 
-    def execute(self, vm: Vm, argv: list[str], timeout: float) -> ExecResult:
-        pid = self._agent(vm, "guest-exec", path=argv[0], arg=argv[1:], **{"capture-output": True})["pid"]
+    def execute(self, vm: Vm, argv: list[str], timeout: float, input: str | None = None) -> ExecResult:
+        extra = {"input-data": base64.b64encode(input.encode()).decode()} if input is not None else {}
+        pid = self._agent(vm, "guest-exec", path=argv[0], arg=argv[1:], **{"capture-output": True}, **extra)["pid"]
         deadline, delay = time.monotonic() + timeout, 0.1
         while not (st := self._agent(vm, "guest-exec-status", pid=pid))["exited"]:
             if time.monotonic() >= deadline:

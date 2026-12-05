@@ -108,7 +108,7 @@ pub fn get(q: &HashMap<String, String>) -> Res<Value> {
 }
 
 /// `from`, its parent, grandparent, ... (stops at a loop or a missing parent).
-fn ancestry(rows: &[(u32, u32)], from: u32) -> Vec<u32> {
+pub(crate) fn ancestry(rows: &[(u32, u32)], from: u32) -> Vec<u32> {
     let mut chain = vec![from];
     while let Some(&(_, parent)) = rows.iter().find(|r| r.0 == *chain.last().unwrap_or(&0)) {
         if parent == 0 || chain.contains(&parent) || chain.len() > 64 {
