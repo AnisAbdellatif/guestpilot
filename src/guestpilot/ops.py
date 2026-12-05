@@ -6,6 +6,7 @@ vm_events and vm_tail need only the guest agent. Plain async functions; server.p
 
 import asyncio
 import base64
+import math
 import re
 import time
 import urllib.parse
@@ -45,6 +46,8 @@ async def _ps(vm: str, script: str, timeout: float = 60) -> str:
     enc = base64.b64encode(("[Console]::OutputEncoding = [Text.Encoding]::UTF8\n" + script).encode("utf-16-le")).decode()
     argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc]
     r = await asyncio.to_thread(vms.execute, vm, argv, timeout)
+    if r.timed_out:
+        raise vms.VmError(f"guest powershell timed out after {timeout:g}s")
     if r.exit_code != 0:
         raise vms.VmError(f"guest powershell failed (exit {r.exit_code}): {(r.stderr or r.stdout).strip()[:500]}")
     return r.stdout.strip()
@@ -65,7 +68,8 @@ async def vm_job_log(vm: str, id: str, offset: int = 0, wait: int = 0, max_bytes
     offset, next_offset, text, truncated}. To follow a job, pass next_offset back as offset each
     time; with wait=N seconds the call returns as soon as there is new text or the job ends, else
     after N seconds (polls every second). Use it for builds and installs instead of long vm_exec
-    timeouts. truncated: the log hit its 64 MB cap and stops growing."""
+    timeouts. max_bytes: 4–1048576 (default 65536); smaller values cannot advance past a UTF-8
+    character. truncated: the log hit its 64 MB cap and stops growing."""
     path = "/job?" + urllib.parse.urlencode({"id": id, "offset": offset, "max_bytes": max_bytes})
     deadline = _now() + wait
     while True:
@@ -86,7 +90,7 @@ async def vm_jobs(vm: str) -> str:
     return _compact(await _call(vm, "GET", "/jobs"))
 
 
-async def vm_ready(vm: str, timeout: int = 180, need_helper: bool = True) -> dict:
+async def vm_ready(vm: str, timeout: float = 180, need_helper: bool = True) -> dict:
     """Waits until the VM can be driven: the guest agent answers and, with need_helper, the helper
     reports a logged-in user and an active session; on Windows also the Default desktop (not on the
     lock screen or a UAC prompt). Use it after vm_start, a reboot or a QMP change. Returns
@@ -121,30 +125,111 @@ async def vm_ready(vm: str, timeout: int = 180, need_helper: bool = True) -> dic
     return out
 
 
-async def vm_reboot(vm: str, timeout: int = 300) -> dict:
-    """Reboots the guest as a clean shutdown followed by a fresh start from the host, then waits
-    like vm_ready. Use it instead of `reboot` / `shutdown /r` inside the guest: UTM's QEMU often
-    hangs on a guest-initiated warm reset (black screen, no agent; utmapp/UTM#3344). If the guest
-    hasn't powered off after 120 s it is forced off (unsaved work is lost)."""
-    if await asyncio.to_thread(guest.is_mac, vm):  # no guest agent: ask UTM for a clean shutdown
-        windows = False
-        await asyncio.to_thread(vms.stop, vm, "request")
-    else:
-        windows = await asyncio.to_thread(guest.is_windows, vm)
-        argv = ["shutdown.exe", "/s", "/t", "0"] if windows else ["/bin/sh", "-c", "(sleep 1; systemctl poweroff) >/dev/null 2>&1 &"]
+async def vm_reboot(vm: str, timeout: float = 300) -> dict:
+    """Reboots by clean shutdown then host start, with one finite, positive timeout budget.
+    Use instead of a guest warm reset (UTM can hang: utmapp/UTM#3344). After at least 120 s
+    without powering off, requests force-off (unsaved work is lost). A timed-out hypervisor
+    request already in flight cannot be recalled; its outcome is unknown, not acknowledged."""
+    entered = _now()
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise vms.VmError("timeout must be a finite positive number")
+    deadline = entered + timeout
+    phase, state, forced, force_requested = "lookup", "unknown", False, False
+    command, submitted = None, False
+    requests = {}
+
+    async def bounded(fn, *args, budget=False):
+        # Lookup and dispatch are separate; an abandoned worker must not submit a later command.
+        active = True
+
+        def run():
+            remaining = deadline - _now()
+            if not active or remaining <= 0:
+                raise TimeoutError
+            nonlocal submitted, force_requested, shutdown_at
+            if command is not None:
+                submitted = True
+                if command == "shutdown":
+                    shutdown_at = _now()
+                force_requested |= command == "force-off"
+                requests[command] = "in_flight_outcome_unknown"
+            result = fn(*args, min(15, remaining)) if budget else fn(*args)
+            if command is not None and active and _now() < deadline and not getattr(result, "timed_out", False):
+                requests[command] = "acknowledged" if result is None or getattr(result, "exit_code", 0) == 0 else "failed"
+            return result
+
         try:
-            await asyncio.to_thread(vms.execute, vm, argv, 15)
-        except vms.VmError:
-            pass  # the guest can go down before the agent answers; the status loop below decides
-    start, forced = _now(), False
-    while (found := await asyncio.to_thread(vms.find, vm)).status != "stopped":
-        if not forced and _now() - start > 120:
-            await asyncio.to_thread(vms.stop, vm, "force")
-            forced = True
-        await asyncio.sleep(2)
-    guest.forget(found.id)
-    await asyncio.to_thread(vms.start, vm)
-    return {**await vm_ready(vm, timeout=timeout), "forced_off": forced}
+            remaining = deadline - _now()
+            if remaining <= 0:
+                raise TimeoutError
+            result = await asyncio.wait_for(asyncio.to_thread(run), remaining)
+            if _now() >= deadline:
+                raise TimeoutError
+            return result
+        finally:
+            active = False
+
+    try:
+        found = await bounded(vms.find, vm)
+        backend = vms.backend_of(found)
+        state = found.status
+        ref = f"{found.id}@{found.host}"
+        phase = "OS detection"
+        windows = False
+        if found.backend != "apple":
+            try:
+                probe = await bounded(backend.execute, found, ["cmd.exe", "/c", "ver"], budget=True)
+                if probe.timed_out:
+                    raise TimeoutError
+                windows = probe.exit_code == 0 and "Windows" in probe.stdout
+            except vms.VmError:
+                pass
+        phase, command, submitted = "shutdown", "shutdown", False
+        shutdown_at = _now()
+        if found.backend == "apple":
+            await bounded(backend.stop, found, "request")
+        else:
+            argv = ["shutdown.exe", "/s", "/t", "0"] if windows else ["/bin/sh", "-c", "(sleep 1; systemctl poweroff) >/dev/null 2>&1 &"]
+            try:
+                await bounded(backend.execute, found, argv, budget=True)
+            except vms.VmError:
+                pass  # the agent can drop before answering; only a confirmed stop allows start
+        command = None
+        while True:
+            phase = "waiting for stop"
+            pool = await bounded(backend.list_vms)
+            current = next((v for v in pool if v.id == found.id), None)
+            if current is None:
+                raise vms.VmError(f"VM {found.id!r} disappeared while waiting for stop")
+            state = current.status
+            if state == "stopped":
+                break
+            if not force_requested and _now() - shutdown_at >= 120:
+                phase, command, submitted = "force-off", "force-off", False
+                await bounded(backend.stop, found, "force")
+                forced, command = True, None
+            remaining = deadline - _now()
+            if remaining <= 0:
+                raise TimeoutError
+            await asyncio.sleep(min(2, remaining))
+        phase, command, submitted = "start", "start", False
+        guest.forget(found.id)
+        await bounded(backend.start, found)
+        command, phase = None, "readiness"
+        remaining = deadline - _now()
+        if remaining <= 0:
+            raise TimeoutError
+        ready = await asyncio.wait_for(vm_ready(ref, timeout=remaining), remaining)
+        if _now() >= deadline:
+            raise TimeoutError
+        return {**ready, "forced_off": forced}
+    except TimeoutError:
+        out = {"ready": False, "forced_off": forced, "force_requested": force_requested,
+               "state": state, "phase": phase, "missing": [phase], "waited_s": round(_now() - entered, 1),
+               "requests": dict(requests)}
+        if command is not None:
+            out.update(command=command, command_status="in_flight_outcome_unknown" if submitted else "not_submitted")
+        return out
 
 
 def _missing(s: dict, needs_helper: bool, windows: bool = True) -> list[str]:
@@ -185,16 +270,17 @@ def _events_script(log: str, provider: str | None, level: str | None, since_minu
         lines.append(f"$f.ProviderName = {_ps_str(provider)}")
     if level is not None:
         lines.append(f"$f.Level = {_LEVELS[level]}")
-    # with a text filter the cap must apply after it, so read more events first
-    lines += [
-        f"$n = {5000 if contains else count}",
-        "try { $e = @(Get-WinEvent -FilterHashtable $f -MaxEvents $n) } catch { if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $e = @() } else { throw } }",
-    ]
+    pipeline = "Get-WinEvent -FilterHashtable $f"
     if contains:
-        lines += [f"$c = {_ps_str(contains)}", "$e = @($e | Where-Object { $_.Message -and $_.Message.IndexOf($c, [StringComparison]::OrdinalIgnoreCase) -ge 0 })"]
+        lines.append(f"$c = {_ps_str(contains)}")
+        pipeline += " | Where-Object { $_.Message -and $_.Message.IndexOf($c, [StringComparison]::OrdinalIgnoreCase) -ge 0 }"
+    else:
+        lines.append(f"$n = {count}")
+        pipeline += " -MaxEvents $n"
     lines += [
-        f"$r = @($e | Select-Object -First {count} | ForEach-Object {{ $m = [string]$_.Message; if ($m.Length -gt 500) {{ $m = $m.Substring(0, 500) }}",
+        f"try {{ $r = @({pipeline} | Select-Object -First {count} | ForEach-Object {{ $m = [string]$_.Message; if ($m.Length -gt 500) {{ $m = $m.Substring(0, 500) }}",
         "  [pscustomobject]@{ time = $_.TimeCreated.ToUniversalTime().ToString('o'); level = $_.LevelDisplayName; provider = $_.ProviderName; id = $_.Id; message = $m } })",
+        "} catch { if ($_.FullyQualifiedErrorId.StartsWith('NoMatchingEventsFound')) { $r = @() } else { throw } }",
         "if ($r.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $r -Compress }",
     ]
     return "\n".join(lines)
