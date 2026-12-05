@@ -32,8 +32,6 @@ mod router;
 mod run;
 #[cfg(any(windows, unix))]
 mod server;
-#[cfg(any(target_os = "linux", all(unix, test)))]
-mod sessenv;
 #[cfg(any(windows, unix))]
 mod shot;
 #[cfg(any(windows, test))]

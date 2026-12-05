@@ -60,8 +60,7 @@ fn spawn_child(_: &Key) -> Option<Proc> {
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     );
     if let Some(g) = g {
-        for (k, v) in crate::sessenv::sanitize(g.uid, &g.env, std::path::Path::new("/run/utm-mcp"))
-        {
+        for (k, v) in g.display_env() {
             cmd.env(k, v);
         }
     }

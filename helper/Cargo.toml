@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 bytes = "1"
-desktop-kit = { version = "0.6.0-beta.1", git = "https://github.com/AnisAbdellatif/desktop-kit", tag = "v0.6.0-beta.1", features = ["capture", "clipboard", "display", "input", "keyboard", "process", "session", "uac", "window"] }
+desktop-kit = { version = "0.6.0-beta.2", git = "https://github.com/AnisAbdellatif/desktop-kit", tag = "v0.6.0-beta.2", features = ["capture", "clipboard", "display", "input", "keyboard", "process", "session", "uac", "window"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -24,16 +24,8 @@ windows = { version = "0.62", features = [
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_System_Com",
-  "Win32_System_DataExchange",
   "Win32_System_Threading",
-  "Win32_UI_Input_KeyboardAndMouse",
 ] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "0.13", features = ["xtest"] }
 
 [profile.release]
 opt-level = "s"

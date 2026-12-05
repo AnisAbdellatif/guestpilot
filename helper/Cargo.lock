@@ -21,7 +21,7 @@ dependencies = [
  "objc2-foundation",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
  "x11rb",
 ]
 
@@ -302,8 +302,8 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "desktop-kit"
-version = "0.6.0-beta.1"
-source = "git+https://github.com/AnisAbdellatif/desktop-kit?tag=v0.6.0-beta.1#c4b9753047ad44a37901f2d18f2ddd2261abaaa2"
+version = "0.6.0-beta.2"
+source = "git+https://github.com/AnisAbdellatif/desktop-kit?tag=v0.6.0-beta.2#9940aeeee95f5c6decad4ba09969772c53883643"
 dependencies = [
  "arboard",
  "core-foundation",
@@ -368,7 +368,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -996,7 +996,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1181,7 +1181,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1331,7 +1331,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "libc",
  "rcgen",
  "rustls",
  "serde",
@@ -1339,7 +1338,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "windows",
- "x11rb",
 ]
 
 [[package]]
