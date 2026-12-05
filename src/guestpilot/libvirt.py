@@ -86,7 +86,7 @@ class LibvirtBackend:
         return vms
 
     def start(self, vm: Vm) -> None:
-        self._virsh("start", vm.id)
+        self._virsh("resume" if vm.status == "paused" else "start", vm.id)
 
     def stop(self, vm: Vm, method: str) -> None:
         check_stop(method)
@@ -112,6 +112,9 @@ class LibvirtBackend:
                 return ExecResult(None, "", f"still running after the timeout (guest pid {pid})", True)
             time.sleep(delay)
             delay = min(delay * 2, 0.5)
+        truncated = [name for name, flag in (("stdout", "out-truncated"), ("stderr", "err-truncated")) if st.get(flag)]
+        if truncated:
+            raise VmError(f"guest command already ran, but {' and '.join(truncated)} was truncated; do not retry the command")
         text = lambda k: base64.b64decode(st.get(k, "")).decode("utf-8", "replace")
         return ExecResult(st.get("exitcode", -st.get("signal", 1)), text("out-data"), text("err-data"), False)
 
@@ -142,28 +145,37 @@ class LibvirtBackend:
         `upload` follows transfer.py (True: guest file -> `local`)."""
         handle = self._agent(vm, "guest-file-open", path=guest_path, mode="rb" if upload else "wb")
         moved = 0
+        temp = None
         try:
+            try:
+                if upload:
+                    with tempfile.NamedTemporaryFile(dir=local.parent, prefix=f".{local.name}.", delete=False) as f:
+                        temp = Path(f.name)
+                        eof = False
+                        while not eof:
+                            for r in self._batch([_agent_line(vm, "guest-file-read", handle=handle, count=CHUNK)] * BATCH):
+                                data = base64.b64decode(r["buf-b64"], validate=True)
+                                if len(data) != r["count"]:
+                                    raise VmError(f"the guest returned {len(data)} of {r['count']} bytes")
+                                f.write(data)
+                                moved += len(data)
+                                eof = eof or r["eof"]
+                else:
+                    with local.open("rb") as f:
+                        while chunks := [c for c in (f.read(CHUNK) for _ in range(BATCH)) if c]:
+                            lines = [_agent_line(vm, "guest-file-write", handle=handle, **{"buf-b64": base64.b64encode(c).decode()}) for c in chunks]
+                            for c, r in zip(chunks, self._batch(lines)):
+                                if r["count"] != len(c):
+                                    raise VmError(f"the guest wrote {r['count']} of {len(c)} bytes")
+                                moved += len(c)
+            finally:
+                self._agent(vm, "guest-file-close", handle=handle)
             if upload:
-                with local.open("wb") as f:
-                    eof = False
-                    while not eof:
-                        for r in self._batch([_agent_line(vm, "guest-file-read", handle=handle, count=CHUNK)] * BATCH):
-                            f.write(base64.b64decode(r["buf-b64"]))
-                            moved += r["count"]
-                            if r["eof"]:
-                                eof = True
-                                break
-            else:
-                with local.open("rb") as f:
-                    while chunks := [c for c in (f.read(CHUNK) for _ in range(BATCH)) if c]:
-                        lines = [_agent_line(vm, "guest-file-write", handle=handle, **{"buf-b64": base64.b64encode(c).decode()}) for c in chunks]
-                        for c, r in zip(chunks, self._batch(lines)):
-                            if r["count"] != len(c):
-                                raise VmError(f"the guest wrote {r['count']} of {len(c)} bytes")
-                            moved += len(c)
+                temp.replace(local)
+            return moved
         finally:
-            self._agent(vm, "guest-file-close", handle=handle)
-        return moved
+            if temp is not None:
+                temp.unlink(missing_ok=True)
 
     def endpoint(self, vm: Vm, ip: str, port: int) -> tuple[str, int]:
         if not self._remote:

@@ -9,6 +9,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlsplit
 
 
 def env(name: str) -> str | None:
@@ -67,6 +68,16 @@ def backends() -> list[Backend]:
         if sys.platform == "darwin" and Path("/Applications/UTM.app").exists():
             found.append(utm.UtmBackend())
         found += [libvirt.LibvirtBackend(u.strip()) for u in (env("LIBVIRT") or "").split(",") if u.strip()]
+        labels = {}
+        for b in found:
+            if isinstance(b, libvirt.LibvirtBackend):
+                u = urlsplit(b.uri)
+                connection = f"{u.scheme}://{u.hostname or ''}{':' + str(u.port) if u.port else ''}{u.path}"
+            else:
+                connection = "UTM"
+            if b.label in labels:
+                raise VmError(f"duplicate backend label {b.label!r}: {labels[b.label]} and {connection}; configure connections with distinct labels")
+            labels[b.label] = connection
         _BACKENDS = found
     return _BACKENDS
 
