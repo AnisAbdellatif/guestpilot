@@ -78,7 +78,17 @@ pub fn start(r: StartReq) -> Res<Value> {
     let tok = session_token(who)?;
     drop(tok);
     ensure_dir()?;
-    prune();
+    let alive = alive_map();
+    prune(|id| {
+        let (Ok(m), Ok(alive)) = (load(id), &alive) else {
+            return false;
+        };
+        match alive.get(&m.pid) {
+            None => true,
+            Some(Some(now)) => m.started.is_some_and(|started| started != *now),
+            Some(None) => false,
+        }
+    });
     // the id is reserved by the empty log file; the runner appends to it
     let (id, _) = new_log()?;
     let dir = Path::new(DIR);
@@ -228,7 +238,7 @@ fn launch(id: &str, r: StartReq) -> Res<()> {
         std::thread::sleep(Duration::from_millis(10));
     }
     // first writer wins: a /job/stop that already wrote -1 keeps it
-    write_exit(id, code as i32);
+    let _ = write_exit(Path::new(DIR), id, code as i32);
     Ok(())
 }
 
@@ -240,16 +250,17 @@ fn load(id: &str) -> Res<Meta> {
     serde_json::from_slice(&raw).map_err(|e| fail(format!("bad job record: {e}")))
 }
 
-fn alive_map() -> HashMap<u32, Option<u64>> {
-    let all: Vec<ProcessInfo> = process::list().unwrap_or_default();
-    all.into_iter().map(|p| (p.pid, p.started)).collect()
+fn alive_map() -> Res<HashMap<u32, Option<u64>>> {
+    let all: Vec<ProcessInfo> = process::list()
+        .map_err(|e| ApiErr::msg(409, format!("cannot verify job process identity: {e}")))?;
+    Ok(all.into_iter().map(|p| (p.pid, p.started)).collect())
 }
 
 fn state(m: &Meta, alive: &HashMap<u32, Option<u64>>) -> (bool, Option<i32>) {
     let up = alive
         .get(&m.pid)
         .is_some_and(|s| joblog::same_process(m.started, *s));
-    joblog::status(read_exit(&m.id), up)
+    joblog::status(read_exit(Path::new(DIR), &m.id), up)
 }
 
 fn log_size(id: &str) -> u64 {
@@ -264,13 +275,13 @@ fn number(q: &HashMap<String, String>, key: &str, default: u64) -> Res<u64> {
 }
 
 pub fn get(q: &HashMap<String, String>) -> Res<Value> {
+    let max = number(q, "max_bytes", 65_536)?;
+    if max < 4 {
+        return Err(bad("max_bytes must be at least 4"));
+    }
     let m = load(q.get("id").map_or("", String::as_str))?;
     let offset = number(q, "offset", 0)?;
-    let max = number(q, "max_bytes", 65_536)?;
-    if max == 0 {
-        return Err(bad("max_bytes must be at least 1"));
-    }
-    let (running, exit) = state(&m, &alive_map());
+    let (running, exit) = state(&m, &alive_map()?);
     let size = log_size(&m.id);
     let offset = offset.min(size);
     let mut buf = Vec::new();
@@ -296,24 +307,47 @@ pub fn get(q: &HashMap<String, String>) -> Res<Value> {
 
 pub fn stop(r: StopReq) -> Res<Value> {
     let m = load(&r.id)?;
-    let alive = alive_map();
-    let (running, _) = state(&m, &alive);
-    // the exit file goes first, so the runner's real exit code (from our kill) loses
-    if running && write_exit(&m.id, -1) {
-        match process::kill(m.pid, r.tree) {
-            Ok(()) | Err(Error::NotFound(_)) => {}
-            Err(e) => {
-                let _ = fs::remove_file(path(&m.id, "exit"));
-                return Err(e.into());
+    stop_in(Path::new(DIR), &m, r.tree, alive_map, process::kill)
+}
+
+fn stop_in(
+    dir: &Path,
+    m: &Meta,
+    tree: bool,
+    list: impl FnOnce() -> Res<HashMap<u32, Option<u64>>>,
+    kill: impl FnOnce(u32, bool) -> desktop_kit::Result<()>,
+) -> Res<Value> {
+    let mut exit = read_exit(dir, &m.id);
+    if exit.is_none() {
+        let alive = list()?;
+        if let Some(started) = alive.get(&m.pid) {
+            if !joblog::verified_process(m.started, *started) {
+                return Err(ApiErr::msg(
+                    409,
+                    "cannot verify job process identity: missing or mismatched start time",
+                ));
             }
+            // shortcut: the pinned kit only kills by PID; use an identity-bound handle when available.
+            // Start times have one-second precision; PID reuse can also race this check and kill.
+            if write_exit(dir, &m.id, -1)
+                .map_err(|e| fail(format!("cannot write the job exit file: {e}")))?
+            {
+                match kill(m.pid, tree) {
+                    Ok(()) | Err(Error::NotFound(_)) => {}
+                    Err(e) => {
+                        let _ = fs::remove_file(dir.join(format!("{}.exit", m.id)));
+                        return Err(e.into());
+                    }
+                }
+            }
+            exit = read_exit(dir, &m.id);
         }
     }
-    let (running, exit) = state(&m, &alive_map());
-    Ok(json!({ "ok": true, "id": m.id, "running": running, "exit_code": exit }))
+    Ok(json!({ "ok": true, "id": m.id, "running": false, "exit_code": exit }))
 }
 
 pub fn list() -> Res<Value> {
-    let alive = alive_map();
+    let alive = alive_map()?;
     let mut ids: Vec<String> = fs::read_dir(DIR)
         .into_iter()
         .flatten()
@@ -337,4 +371,148 @@ pub fn list() -> Res<Value> {
         j
     });
     Ok(Value::Array(jobs.collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobfiles::{put, tests::scratch};
+
+    fn meta(started: Option<u64>) -> Meta {
+        Meta {
+            id: "20231114-221320-00ab".into(),
+            pid: 123,
+            started,
+            argv0: "test".into(),
+        }
+    }
+
+    #[test]
+    fn uncertain_identity_never_kills_or_records_exit() {
+        let d = scratch("stop-uncertain");
+        for (recorded, observed) in [
+            (None, None),
+            (None, Some(5)),
+            (Some(5), None),
+            (Some(5), Some(9)),
+        ] {
+            let m = meta(recorded);
+            let e = stop_in(
+                &d,
+                &m,
+                true,
+                || Ok(HashMap::from([(m.pid, observed)])),
+                |_, _| panic!("must not kill"),
+            )
+            .unwrap_err();
+            assert_eq!(e.0, 409);
+            assert!(e.1["error"].as_str().unwrap().contains("identity"));
+            assert!(!d.join(format!("{}.exit", m.id)).exists());
+        }
+        let m = meta(Some(5));
+        let e = stop_in(
+            &d,
+            &m,
+            true,
+            || Err(ApiErr::msg(409, "cannot enumerate processes")),
+            |_, _| panic!("must not kill"),
+        )
+        .unwrap_err();
+        assert_eq!(e.0, 409);
+        assert!(!d.join(format!("{}.exit", m.id)).exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn verified_stop_and_recorded_result_are_idempotent() {
+        let d = scratch("stop-verified");
+        let m = meta(Some(5));
+        let result = stop_in(
+            &d,
+            &m,
+            true,
+            || Ok(HashMap::from([(m.pid, Some(5))])),
+            |pid, tree| {
+                assert_eq!(pid, m.pid);
+                assert!(tree);
+                assert_eq!(read_exit(&d, &m.id), Some(-1));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            json!({"ok":true, "id":m.id, "running":false, "exit_code":-1})
+        );
+        let again = stop_in(
+            &d,
+            &m,
+            true,
+            || panic!("finished job needs no process listing"),
+            |_, _| panic!("must not kill"),
+        )
+        .unwrap();
+        assert_eq!(again, result);
+        fs::remove_file(d.join(format!("{}.exit", m.id))).unwrap();
+        write_exit(&d, &m.id, 0).unwrap();
+        let finished = stop_in(
+            &d,
+            &m,
+            true,
+            || panic!("finished"),
+            |_, _| panic!("must not kill"),
+        )
+        .unwrap();
+        assert_eq!(finished["exit_code"], 0);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn absent_process_is_not_killed_or_given_a_synthetic_result() {
+        let d = scratch("stop-gone");
+        let m = meta(Some(5));
+        let result = stop_in(
+            &d,
+            &m,
+            false,
+            || Ok(HashMap::new()),
+            |_, _| panic!("must not kill"),
+        )
+        .unwrap();
+        assert_eq!(result["running"], false);
+        assert_eq!(result["exit_code"], Value::Null);
+        assert!(read_exit(&d, &m.id).is_none());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn stop_preserves_kill_error_cleanup_and_reports_marker_errors() {
+        let d = scratch("stop-errors");
+        let m = meta(Some(5));
+        let list = || Ok(HashMap::from([(m.pid, Some(5))]));
+        let e = stop_in(&d, &m, false, list, |_, _| {
+            Err(Error::Os("kill denied".into()))
+        })
+        .unwrap_err();
+        assert_eq!(e.0, 500);
+        assert!(!d.join(format!("{}.exit", m.id)).exists());
+        put(&d, &m.id, "exit", b"invalid").unwrap();
+        let e = stop_in(&d, &m, false, list, |_, _| {
+            panic!("cannot record exit; must not kill")
+        })
+        .unwrap_err();
+        assert_eq!(e.0, 500);
+        assert!(e.1["error"].as_str().unwrap().contains("exit file"));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn log_rejects_chunks_smaller_than_one_unicode_scalar() {
+        for max in 0..4 {
+            let q = HashMap::from([("max_bytes".into(), max.to_string())]);
+            let e = get(&q).unwrap_err();
+            assert_eq!(e.0, 400);
+            assert_eq!(e.1["error"], "max_bytes must be at least 4");
+        }
+    }
 }

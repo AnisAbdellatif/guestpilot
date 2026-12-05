@@ -1,5 +1,6 @@
 //! The job folder: file names, the shared log writer, exit files, pruning.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Write};
@@ -151,43 +152,77 @@ pub fn pump(mut pipe: File, log: Arc<Log>, done: Arc<AtomicBool>) {
     done.store(true, Ordering::SeqCst);
 }
 
-/// Writes the exit file unless one exists (the first writer wins); true if this call wrote it.
-pub fn write_exit(id: &str, code: i32) -> bool {
-    private(OpenOptions::new().write(true).create_new(true))
-        .open(path(id, "exit"))
-        .and_then(|mut f| write!(f, "{code}"))
-        .is_ok()
+/// First writer wins; false means an exit code is already recorded, not an I/O failure.
+pub fn write_exit(dir: &Path, id: &str, code: i32) -> std::io::Result<bool> {
+    let p = path_in(dir, id, "exit");
+    let mut f = match private(OpenOptions::new().write(true).create_new(true)).open(&p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && read_exit(dir, id).is_some() => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = write!(f, "{code}") {
+        drop(f);
+        let _ = fs::remove_file(p);
+        return Err(e);
+    }
+    Ok(true)
 }
 
-pub fn read_exit(id: &str) -> Option<i32> {
-    fs::read_to_string(path(id, "exit"))
+pub fn read_exit(dir: &Path, id: &str) -> Option<i32> {
+    fs::read_to_string(path_in(dir, id, "exit"))
         .ok()?
         .trim()
         .parse()
         .ok()
 }
 
-/// Deletes job files older than a week.
-pub fn prune() {
-    prune_in(Path::new(DIR), KEEP);
+const EXTENSIONS: [&str; 5] = ["req", "err", "log", "json", "exit"];
+
+/// Best effort: only terminal groups older than a week with no live/uncertain record.
+pub fn prune(gone: impl Fn(&str) -> bool) {
+    prune_in(Path::new(DIR), KEEP, SystemTime::now(), gone);
 }
 
-fn prune_in(dir: &Path, keep: Duration) {
-    let Ok(dir) = fs::read_dir(dir) else { return };
-    for e in dir.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > keep);
-        if old
-            && name
-                .split_once('.')
-                .is_some_and(|(id, _)| joblog::valid_id(id))
-        {
-            let _ = fs::remove_file(e.path());
+fn prune_in(dir: &Path, keep: Duration, now: SystemTime, gone: impl Fn(&str) -> bool) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let ids: HashSet<_> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_owned();
+            let (id, ext) = name.split_once('.')?;
+            (joblog::valid_id(id) && EXTENSIONS.contains(&ext)).then(|| id.to_owned())
+        })
+        .collect();
+    for id in ids {
+        let regular = |ext| {
+            fs::symlink_metadata(path_in(dir, &id, ext)).is_ok_and(|m| m.file_type().is_file())
+        };
+        let old = |ext| {
+            fs::symlink_metadata(path_in(dir, &id, ext))
+                .ok()
+                .filter(|m| m.file_type().is_file())
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age > keep)
+        };
+        // A pending request is not proof of completion, even with an old marker.
+        if !matches!(path_in(dir, &id, "req").try_exists(), Ok(false)) {
+            continue;
+        }
+        let completed = old("exit") && read_exit(dir, &id).is_some() && gone(&id);
+        let failed = old("err")
+            && read_err(dir, &id).is_some()
+            && matches!(path_in(dir, &id, "json").try_exists(), Ok(false));
+        if completed || failed {
+            for ext in EXTENSIONS {
+                if regular(ext) {
+                    let _ = fs::remove_file(path_in(dir, &id, ext));
+                }
+            }
         }
     }
 }
@@ -206,13 +241,22 @@ pub fn new_log() -> Res<(String, File)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn scratch(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("utm-jobfiles-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
+    pub(crate) fn scratch(tag: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!(
+            "guestpilot-jobfiles-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&d).unwrap();
         d
     }
 
@@ -260,22 +304,85 @@ mod tests {
     }
 
     #[test]
-    fn prune_removes_stale_req_and_err_only() {
+    fn prune_uses_terminal_group_age_and_preserves_live_or_uncertain_jobs() {
         let d = scratch("prune");
-        for ext in ["req", "err", "log"] {
-            put(&d, ID, ext, b"x").unwrap();
+        let now = SystemTime::now();
+        let old = now - KEEP - Duration::from_secs(1);
+        let make = |suffix: u16, ext, bytes: &[u8], age| {
+            let id = format!("20231114-221320-{suffix:04x}");
+            put(&d, &id, ext, bytes).unwrap();
+            File::options()
+                .write(true)
+                .open(path_in(&d, &id, ext))
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(age))
+                .unwrap();
+        };
+        // Old live record, new output; even a stale stop marker is not proof of death.
+        for ext in ["json", "exit"] {
+            make(1, ext, b"0", old);
         }
-        put(&d, "notes", "txt", b"x").unwrap();
-        prune_in(&d, Duration::from_secs(3600));
-        assert!(path_in(&d, ID, "req").exists(), "fresh files stay");
-        prune_in(&d, Duration::ZERO);
-        std::thread::sleep(Duration::from_millis(20));
-        prune_in(&d, Duration::ZERO);
-        for ext in ["req", "err", "log"] {
-            assert!(!path_in(&d, ID, ext).exists(), "{ext}");
+        make(1, "log", b"new output", now);
+        // Completed group, including recent output, is collected together.
+        for ext in ["json", "exit", "log"] {
+            make(2, ext, b"0", if ext == "log" { now } else { old });
         }
-        assert!(d.join("notes.txt").exists(), "foreign files stay");
-        let _ = fs::remove_dir_all(d);
+        make(2, "custom", b"foreign", old);
+        make(2, "exit.bak", b"foreign", old);
+        make(3, "json", b"0", old);
+        make(3, "exit", b"0", now); // Old metadata is not the retention clock.
+        make(4, "json", b"0", old); // No completion marker.
+        make(5, "req", b"request", old); // Never prune a starting job.
+        make(5, "exit", b"0", old);
+        make(6, "exit", b"broken", old);
+        make(7, "err", br#"{"code":400,"error":"startup failed"}"#, old);
+        make(7, "log", b"", old);
+        make(8, "err", br#"{"code":400,"error":"uncertain"}"#, old);
+        make(8, "json", b"0", old); // A startup error cannot override a record.
+        make(9, "exit", b"0", old); // Failed process listing / unknown identity.
+        put(&d, "notes", "txt", b"foreign").unwrap();
+        put(&d, "20231114-221320-00AB", "exit", b"0").unwrap();
+        prune_in(&d, KEEP, now, |id| {
+            id != "20231114-221320-0001" && id != "20231114-221320-0009"
+        });
+        for suffix in [1, 3, 4, 5, 6, 8, 9] {
+            let id = format!("20231114-221320-{suffix:04x}");
+            assert!(
+                EXTENSIONS.iter().any(|ext| path_in(&d, &id, ext).exists()),
+                "{id}"
+            );
+        }
+        assert!(path_in(&d, "20231114-221320-0001", "json").exists());
+        assert!(path_in(&d, "20231114-221320-0001", "log").exists());
+        for suffix in [2, 7] {
+            let id = format!("20231114-221320-{suffix:04x}");
+            assert!(
+                !EXTENSIONS.iter().any(|ext| path_in(&d, &id, ext).exists()),
+                "{id}"
+            );
+        }
+        for name in [
+            "20231114-221320-0002.custom",
+            "20231114-221320-0002.exit.bak",
+            "notes.txt",
+            "20231114-221320-00AB.exit",
+        ] {
+            assert!(d.join(name).exists(), "{name}");
+        }
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn exit_creation_distinguishes_existing_result_and_io_errors() {
+        let d = scratch("exits");
+        assert!(write_exit(&d, ID, -1).unwrap());
+        assert!(!write_exit(&d, ID, 0).unwrap());
+        assert_eq!(read_exit(&d, ID), Some(-1));
+        fs::remove_file(path_in(&d, ID, "exit")).unwrap();
+        put(&d, ID, "exit", b"invalid").unwrap();
+        assert!(write_exit(&d, ID, -1).is_err());
+        fs::remove_dir_all(&d).unwrap();
+        assert!(write_exit(&d, ID, -1).is_err());
     }
 
     #[cfg(unix)]
