@@ -1,27 +1,34 @@
-"""The in-guest helper (Windows and Linux) and the guest's keyboard layout.
+"""The in-guest helper (Windows, Linux and macOS) and the guest's keyboard layout.
 
 vm_exec runs as SYSTEM in session 0 on Windows: no desktop, no clipboard, no keyboard layout.
 `utm-helper.exe` (Rust, helper/) runs as SYSTEM *inside the logged-in user's session* (a SYSTEM
-service, `--supervise`, keeps a `--session` child there) and serves HTTP on PORT; `call` is the
-client. Being SYSTEM on the input desktop, it also sees elevated windows and the UAC prompt.
-The token is generated at install and kept in C:\\ProgramData\\utm-mcp\\token, readable by
-SYSTEM and Administrators only. Without the helper, the layout comes from the user's registry.
+service, `--supervise`, keeps a `--session` child there) and serves TLS (HTTPS) on PORT; `call` is
+the client, pinning the helper's self-signed certificate per VM and rotating on clones/restores.
+Being SYSTEM on the input desktop, it also sees elevated windows and the UAC prompt.
+The token is generated inside the guest on all three OSes (so it never appears on a command line);
+on Windows it is kept in C:\\ProgramData\\utm-mcp\\token, readable by SYSTEM and Administrators
+only. Without the helper, the layout comes from the user's registry.
 On Linux the same helper (static musl binary) runs as root from the systemd unit `utm-mcp-helper`
 (`--supervise` keeps a `--session` child in the graphical session); files live in /var/lib/utm-mcp
-(0700 root) and the token is generated inside the guest, so it never appears on a command line.
+(0700 root). On macOS the binary is signed on the host with hardened runtime (macsign.py) before
+transfer and runs as a LaunchAgent in the user's GUI session.
 """
 
 import hashlib
+import http.client
 import importlib.metadata
 import json
-import secrets
+import os
+import socket
+import ssl
+import tempfile
+import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import keys, transfer, utm
+from . import keys, macsign, transfer, utm
 
 PORT = 47123
 DIR = r"C:\ProgramData\utm-mcp"
@@ -46,8 +53,9 @@ if ($s) { $id = $s }
 "klid:$id"
 """
 
-# Runs as SYSTEM: stop any old helper (supervisor first, or it respawns the child), lock the folder
-# down to SYSTEM and Administrators, write the token.
+# Runs as SYSTEM: stop any old helper (supervisor first, or it respawns the child), refuse
+# reparse points, reset foreign ownership, lock the folder down to SYSTEM and Administrators,
+# and generate the token inside the guest (never in argv).
 _PREPARE = r"""
 $ErrorActionPreference = 'Stop'
 $d = '{dir}'
@@ -55,12 +63,25 @@ Stop-ScheduledTask -TaskName '{task}' -ErrorAction SilentlyContinue
 Get-CimInstance Win32_Process -Filter "name='utm-helper.exe'" | Where-Object {{ $_.CommandLine -like '*--supervise*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}
 Stop-Process -Name utm-helper -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 500
+if (Test-Path -LiteralPath $d) {{
+  $i = Get-Item -LiteralPath $d -Force
+  if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw "refusing: $d is a reparse point" }}
+  $o = (Get-Acl -LiteralPath $d).GetOwner([Security.Principal.SecurityIdentifier]).Value
+  if ($o -ne 'S-1-5-18' -and $o -ne 'S-1-5-32-544') {{
+    cmd /c rd /s /q "$d"
+    if ($LASTEXITCODE -ne 0) {{ throw 'rd failed' }}
+  }}
+}}
 New-Item -ItemType Directory -Force $d | Out-Null
 icacls $d /reset /T /C /Q | Out-Null
 icacls $d /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
 if ($LASTEXITCODE -ne 0) {{ throw 'icacls failed' }}
+icacls $d /setowner '*S-1-5-18' /T /C /L /Q | Out-Null
+if ($LASTEXITCODE -ne 0) {{ throw 'icacls failed' }}
 Get-ChildItem $d -File | Where-Object Name -ne 'utm-helper.exe' | Remove-Item -Force
-[IO.File]::WriteAllText("$d\token", '{token}')
+$b = New-Object byte[] 32
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+[IO.File]::WriteAllText("$d\token", (-join ($b | ForEach-Object {{ $_.ToString('x2') }})))
 'ok'
 """
 
@@ -76,9 +97,10 @@ Register-ScheduledTask -Force -TaskName '{task}' -Action $act -Trigger (New-Sche
 Start-ScheduledTask -TaskName '{task}'
 """
 
-# Runs as root: stop any old helper, lock the folder down, make the token in the guest (never in argv).
+# Runs as root: stop any old helper, clear old TLS credentials, lock the folder down, make the token in the guest (never in argv).
 _LINUX_PREPARE = r"""
 systemctl stop {unit} 2>/dev/null; pkill -x utm-helper; sleep 0.5
+rm -f {dir}/cert.pem {dir}/key.pem
 umask 077; mkdir -p {dir}/jobs && chmod 700 {dir} && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > {dir}/token && test -s {dir}/token && echo ok
 """
 
@@ -99,8 +121,16 @@ WantedBy=multi-user.target
 EOF
 """
 
-# Runs as root: admit the host's address when ufw or firewalld is active, and remember it for uninstall.
+# Runs as root: admit the host's address when ufw or firewalld is active, dropping any prior host_ip rule, and remember it for uninstall.
 _LINUX_FIREWALL = """
+old=$(cat {dir}/host_ip 2>/dev/null)
+if [ -n "$old" ] && [ "$old" != "{host}" ]; then
+  old_rule="rule family=ipv4 source address=$old port port={port} protocol=tcp accept"
+  command -v ufw >/dev/null && ufw delete allow from "$old" to any port {port} proto tcp >/dev/null 2>&1
+  if command -v firewall-cmd >/dev/null; then
+    firewall-cmd --permanent --remove-rich-rule="$old_rule" >/dev/null 2>&1; firewall-cmd --remove-rich-rule="$old_rule" >/dev/null 2>&1
+  fi
+fi
 rule='rule family=ipv4 source address={host} port port={port} protocol=tcp accept'
 if command -v ufw >/dev/null && ufw status | grep -q '^Status: active'; then
   ufw allow from {host} to any port {port} proto tcp >/dev/null && echo {host} > {dir}/host_ip && echo ok
@@ -124,10 +154,10 @@ rm -f /etc/systemd/system/{unit}.service; systemctl daemon-reload
 pkill -x utm-helper; rm -rf {dir}; echo ok
 """
 
-# Runs as the guest user (over SSH): stop any old helper, make the token in the guest (never in argv).
+# Runs as the guest user (over SSH): stop any old helper, clear old TLS credentials / legacy guest keychain, make the token in the guest (never in argv).
 _MAC_PREPARE = r"""
 launchctl bootout gui/$(id -u)/{label} 2>/dev/null; pkill -x utm-helper; sleep 0.5
-umask 077; d="{dir}"; mkdir -p "$d" && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$d/token" && test -s "$d/token" && echo ok
+umask 077; d="{dir}"; mkdir -p "$d" && rm -f "$d/cert.pem" "$d/key.pem" "$d/sign.keychain-db" && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$d/token" && test -s "$d/token" && echo ok
 """
 
 # Runs as the guest user: a LaunchAgent in their GUI session (so it has their pasteboard and, once granted, Screen Recording).
@@ -144,28 +174,37 @@ EOF
 launchctl bootstrap gui/$(id -u) "$p" && echo ok
 """
 
-# Runs as the guest user: sign the helper with a stable self-signed identity (kept in its own keychain with an
-# empty password, so no GUI prompt). macOS grants Accessibility / Screen Recording to a code signature; an
-# ad-hoc one changes with every build and loses the grant on each update.
-_MAC_SIGN = r"""
-d="{dir}"; kc="$d/sign.keychain-db"
-codesign -dvv "$d/utm-helper" 2>&1 | grep -q "Authority=Developer ID" && echo ok && exit 0
-if ! security find-identity -p codesigning "$kc" 2>/dev/null | grep -q utm-mcp-helper; then
-  t=$(mktemp -d) && cd "$t" || exit 1
-  printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=utm-mcp-helper\n[ext]\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\nbasicConstraints=critical,CA:false\n' > o.cnf
-  openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -days 3650 -config o.cnf 2>/dev/null &&
-  openssl pkcs12 -export -inkey k.pem -in c.pem -out c.p12 -passout pass:x 2>/dev/null || exit 1
-  rm -f "$kc"; security create-keychain -p "" "$kc" && security set-keychain-settings "$kc" &&
-  security import c.p12 -k "$kc" -P x -T /usr/bin/codesign >/dev/null &&
-  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" "$kc" >/dev/null || exit 1
-  rm -rf "$t"
-fi
-security unlock-keychain -p "" "$kc" && codesign --force --keychain "$kc" -s utm-mcp-helper "$d/utm-helper" && echo ok
+# Per-OS credential rotation: stop helper, wipe token/cert/key, regenerate token in-guest, restart helper.
+_ROTATE = r"""
+$ErrorActionPreference = 'Stop'
+$d = '{dir}'
+Stop-ScheduledTask -TaskName '{task}' -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "name='utm-helper.exe'" | Where-Object {{ $_.CommandLine -like '*--supervise*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}
+Stop-Process -Name utm-helper -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 500
+Remove-Item -LiteralPath "$d\token", "$d\cert.pem", "$d\key.pem" -Force -ErrorAction SilentlyContinue
+$b = New-Object byte[] 32
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+[IO.File]::WriteAllText("$d\token", (-join ($b | ForEach-Object {{ $_.ToString('x2') }})))
+Start-ScheduledTask -TaskName '{task}'
+'ok'
+"""
+
+_LINUX_ROTATE = r"""
+systemctl stop {unit} 2>/dev/null; pkill -x utm-helper; sleep 0.5
+rm -f {dir}/token {dir}/cert.pem {dir}/key.pem
+umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > {dir}/token && test -s {dir}/token && systemctl start {unit} && echo ok
+"""
+
+_MAC_ROTATE = r"""
+umask 077; d="{dir}"; rm -f "$d/token" "$d/cert.pem" "$d/key.pem" && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$d/token" && test -s "$d/token" && launchctl kickstart -k gui/$(id -u)/{label} && echo ok
 """
 
 _MAC_UNINSTALL = """
 launchctl bootout gui/$(id -u)/{label} 2>/dev/null; pkill -x utm-helper
-rm -f "$HOME/Library/LaunchAgents/{label}.plist"; rm -rf "{dir}"; echo ok
+rm -f "$HOME/Library/LaunchAgents/{label}.plist"; rm -rf "{dir}"
+j=/private/tmp/utm-mcp-jobs; [ -O "$j" ] && [ ! -L "$j" ] && rm -rf "$j"
+echo ok
 """
 
 # Runs as SYSTEM: the reverse of _PREPARE + _START.
@@ -177,13 +216,24 @@ Get-CimInstance Win32_Process -Filter "name='utm-helper.exe'" | Where-Object {{ 
 Stop-Process -Name utm-helper -Force
 Get-NetFirewallRule -DisplayName utm-helper | Remove-NetFirewallRule
 Start-Sleep -Milliseconds 500
-Remove-Item -Recurse -Force '{dir}'
-if (Test-Path '{dir}') {{ 'dir still there' }} else {{ 'ok' }}
+$i = Get-Item -LiteralPath '{dir}' -Force
+if ($i -and ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{ [IO.Directory]::Delete('{dir}', $false) }} elseif ($i) {{ cmd /c rd /s /q "{dir}" }}
+if (Test-Path '{dir}') {{ 'dir still there' }} elseif (Get-ScheduledTask -TaskName '{task}') {{ 'task still there' }} elseif (Get-NetFirewallRule -DisplayName utm-helper) {{ 'firewall rule still there' }} else {{ 'ok' }}
 """
 
 _cache: dict[str, tuple[float, str, str]] = {}  # VM -> (time, layout, how it was found)
 CACHE_SECS = 60  # shortcut: a layout switch in the guest shows up within a minute; vm_layout refreshes
-_conn: dict[str, tuple[str, str]] = {}  # VM -> (guest IPv4, helper token)
+_conn: dict[str, tuple[str, str, str]] = {}  # VM -> (guest IPv4, helper token, cert fingerprint)
+_pins_lock = threading.Lock()
+_TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+_TLS.check_hostname = False
+_TLS.verify_mode = ssl.CERT_NONE  # trust comes from the pinned fingerprint read over the guest agent
+_TLS.minimum_version = ssl.TLSVersion.TLSv1_2
+MAX_REPLY = 64 << 20  # above the largest legitimate screenshot PNG
+
+
+def forget(vm_id: str) -> None:
+    _conn.pop(vm_id, None)
 
 
 def _ps(vm: str, script: str, timeout: float = 30) -> str:
@@ -213,55 +263,230 @@ class HelperError(utm.UtmError):
         self.code = code
 
 
-def _connect(vm: str) -> tuple[str, str]:
+def _pins_path() -> Path:
+    return utm.state_dir() / "helper-pins.json"
+
+
+def _load_pins() -> dict[str, str]:
+    try:
+        data = json.loads(_pins_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _save_pins(pins: dict[str, str]) -> None:
+    path = _pins_path()
+    tmp = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix="helper-pins.", suffix=".tmp", delete=False, encoding="utf-8")
+    try:
+        os.chmod(tmp.name, 0o600)
+        json.dump(pins, tmp, indent=2)
+        tmp.write("\n")
+        tmp.close()
+        os.replace(tmp.name, path)
+    except BaseException:
+        tmp.close()
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
+
+
+def _set_pin(uuid: str, fp: str) -> None:
+    with _pins_lock:
+        pins = _load_pins()
+        pins[uuid] = fp
+        _save_pins(pins)
+
+
+def _drop_pin(uuid: str) -> None:
+    with _pins_lock:
+        pins = _load_pins()
+        if pins.pop(uuid, None) is not None:
+            _save_pins(pins)
+
+
+def _secret_argv(vm: str) -> tuple[list[str], list[str]]:
     if is_mac(vm):
-        argv = ["sh", "-c", f'cat "{MAC_DIR}/token"']
-    else:
-        argv = ["cmd.exe", "/c", "type", DIR + r"\token"] if is_windows(vm) else ["cat", LINUX_DIR + "/token"]
-    r = utm.execute(vm, argv, 15)
+        return ["sh", "-c", f'cat "{MAC_DIR}/token"'], ["sh", "-c", f'cat "{MAC_DIR}/cert.pem"']
+    if is_windows(vm):
+        return ["cmd.exe", "/c", "type", DIR + r"\token"], ["cmd.exe", "/c", "type", DIR + r"\cert.pem"]
+    return ["cat", f"{LINUX_DIR}/token"], ["cat", f"{LINUX_DIR}/cert.pem"]
+
+
+def _read_secrets(vm: str) -> tuple[str, str]:
+    """Read the helper bearer token and TLS certificate SHA-256 fingerprint via the guest agent / SSH."""
+    token_argv, cert_argv = _secret_argv(vm)
+    r = utm.execute(vm, token_argv, 15)
     if r.exit_code != 0 or not r.stdout.strip():
         raise HelperError("helper not installed: call vm_helper_install")
-    return transfer.guest_ipv4(vm), r.stdout.strip()
-
-
-def _error(e: urllib.error.HTTPError) -> HelperError:
+    rc = utm.execute(vm, cert_argv, 15)
+    if rc.exit_code != 0 or not rc.stdout.strip():
+        raise HelperError("helper has no TLS certificate yet (old helper or still starting): call vm_helper_install")
     try:
-        body = json.loads(e.read())
-        extra = {k: v for k, v in body.items() if k != "error"}
-        detail = f"{body.get('error', body)}" + (f" {json.dumps(extra)}" if extra else "")
+        der = ssl.PEM_cert_to_DER_cert(rc.stdout.strip())
+    except ValueError:
+        der = b""
+    if not der:
+        raise HelperError("helper has no TLS certificate yet (old helper or still starting): call vm_helper_install")
+    return r.stdout.strip(), hashlib.sha256(der).hexdigest()
+
+
+def _await_secrets(vm: str, timeout: float, timeout_msg: str, old_fp: str | None = None) -> tuple[str, str]:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            token, fp = _read_secrets(vm)
+            if fp != old_fp:
+                return token, fp
+        except HelperError as e:
+            last = str(e)
+        else:
+            last = "TLS certificate did not change"
+        if time.monotonic() >= deadline:
+            raise HelperError(timeout_msg.format(err=last))
+        time.sleep(0.5)
+
+
+def _rotate(vm: str) -> None:
+    """Rotate helper token + TLS keypair inside the guest and wait for the new certificate."""
+    try:
+        _, old_fp = _read_secrets(vm)
+    except HelperError:
+        old_fp = None
+    if is_mac(vm):
+        _sh(vm, _MAC_ROTATE.format(dir=MAC_DIR, label=MAC_LABEL), "rotating the helper's credentials")
+    elif is_windows(vm):
+        out = _ps(vm, _ROTATE.format(dir=DIR, task=TASK), 60)
+        if out != "ok":
+            raise utm.UtmError(f"rotating the helper's credentials failed: {out[:200]!r}")
+    else:
+        _sh(vm, _LINUX_ROTATE.format(dir=LINUX_DIR, unit=UNIT), "rotating the helper's credentials")
+    _await_secrets(vm, 20, "rotating the helper's credentials timed out: call vm_helper_install", old_fp)
+
+
+def _pin_installed(vm: str) -> None:
+    _, fp = _await_secrets(vm, 15, "helper installed but did not create a TLS certificate: {err}")
+    _set_pin(utm.find(vm).id, fp)
+
+
+def _connect(vm: str) -> tuple[str, str, str]:
+    uuid = utm.find(vm).id
+    token, fp = _read_secrets(vm)
+    with _pins_lock:
+        pins = _load_pins()
+        pinned = pins.get(uuid) == fp and not any(k != uuid and v == fp for k, v in pins.items())
+    if not pinned:
+        _rotate(vm)
+        token, fp = _read_secrets(vm)
+        _set_pin(uuid, fp)
+    return transfer.guest_ipv4(vm), token, fp
+
+
+def _error(status: int, reason: str, body: bytes) -> HelperError:
+    try:
+        parsed = json.loads(body)
+        extra = {k: v for k, v in parsed.items() if k != "error"}
+        detail = f"{parsed.get('error', parsed)}" + (f" {json.dumps(extra)}" if extra else "")
     except (ValueError, AttributeError):
-        detail = e.reason
-    return HelperError(f"helper {e.code}: {detail}", e.code)
+        detail = reason
+    return HelperError(f"helper {status}: {detail[:2000]}", status)
 
 
 def call_with_headers(
     vm: str, method: str, path: str, body: dict | None = None, query: dict | None = None, timeout: float = 60
 ) -> tuple[dict | bytes, dict[str, str]]:
-    """One helper request; the JSON reply as a dict, anything else (a PNG) as bytes, plus headers.
-    A 401 or a connection failure drops the cached address and token and retries once."""
+    """One helper request with total deadline, 64 MiB reply cap, no redirects and no proxy; retries once on 401, pin mismatch or connection error (GET/PUT or before sending)."""
+    path_q = path + (f"?{urllib.parse.urlencode(query)}" if query else "")
+    data = None if body is None else json.dumps(body).encode()
     for attempt in (0, 1):
         if vm not in _conn:
             _conn[vm] = _connect(vm)
-        ip, token = _conn[vm]
-        url = f"http://{ip}:{PORT}{path}" + (f"?{urllib.parse.urlencode(query)}" if query else "")
-        data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(url, data, {"Authorization": f"Bearer {token}"}, method=method)
+        ip, token, fp = _conn[vm]
+        headers = {"Authorization": f"Bearer {token}"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        t0 = time.monotonic()
+        conn = http.client.HTTPSConnection(ip, PORT, timeout=timeout, context=_TLS)
+        expired, done, stop, r = threading.Event(), threading.Event(), None, None
+        sent = False
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                raw, kind, headers = r.read(), r.headers.get_content_type(), dict(r.headers.items())
-            return (json.loads(raw) if kind == "application/json" else raw), headers
-        except urllib.error.HTTPError as e:
-            if e.code != 401 or attempt:
-                raise _error(e) from None
-            _conn.pop(vm, None)
-        except urllib.error.URLError as e:
-            _conn.pop(vm, None)
-            if isinstance(e.reason, TimeoutError):
+            conn.connect()
+            der = conn.sock.getpeercert(binary_form=True)
+            if not der or hashlib.sha256(der).hexdigest() != fp:
+                _conn.pop(vm, None)
+                if attempt:
+                    raise HelperError(
+                        f"the service on {ip}:{PORT} is not this VM's helper "
+                        "(TLS certificate does not match the one in the guest): "
+                        "something else holds the port; vm_helper_install restarts the helper"
+                    )
+                continue
+            sock = conn.sock  # own reference: getresponse() clears conn.sock on Connection: close / HTTP/1.0
+
+            def _expire():
+                if done.is_set():
+                    return
+                expired.set()
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+            stop = threading.Timer(max(0.0, timeout - (time.monotonic() - t0)), _expire)
+            stop.start()
+            sent = True
+            conn.request(method, path_q, data, headers)
+            r = conn.getresponse()
+            if r.status == 401 and not attempt:
+                _conn.pop(vm, None)
+                continue
+            if r.status >= 300 or r.status < 200:
+                err_body = r.read(65536)
+                if expired.is_set():
+                    _conn.pop(vm, None)
+                    raise HelperError(f"helper did not answer within {timeout:.0f}s")
+                raise _error(r.status, r.reason, err_body)
+            try:
+                cl = int(r.getheader("Content-Length") or 0)
+            except ValueError:
+                cl = 0
+            if cl > MAX_REPLY:
+                raise HelperError("helper reply too large")
+            raw = r.read(MAX_REPLY + 1)
+            if len(raw) > MAX_REPLY:
+                raise HelperError("helper reply too large")
+            if expired.is_set() or (r.length or 0) > 0:  # read(amt) returns a short body silently
+                if expired.is_set():
+                    _conn.pop(vm, None)
+                raise HelperError(f"helper did not answer within {timeout:.0f}s")
+            if r.msg.get_content_type() == "application/json":
+                try:
+                    out = json.loads(raw)
+                except ValueError as e:
+                    raise HelperError(f"helper returned invalid JSON: {e}") from None
+            else:
+                out = raw
+            return out, dict(r.getheaders())
+        except http.client.HTTPException as e:
+            if expired.is_set():
+                _conn.pop(vm, None)
                 raise HelperError(f"helper did not answer within {timeout:.0f}s") from None
-            if attempt:
-                raise HelperError(NOT_RUNNING if isinstance(e.reason, ConnectionRefusedError) else f"cannot reach the helper at {ip}: {e.reason}") from None
-        except TimeoutError:
-            raise HelperError(f"helper did not answer within {timeout:.0f}s") from None
+            raise HelperError(f"helper reply cut off: {type(e).__name__}") from None
+        except OSError as e:
+            _conn.pop(vm, None)
+            if expired.is_set() or isinstance(e, TimeoutError):
+                raise HelperError(f"helper did not answer within {timeout:.0f}s") from None
+            if attempt or (sent and method not in ("GET", "PUT")):
+                raise HelperError(NOT_RUNNING if isinstance(e, ConnectionRefusedError) else f"cannot reach the helper at {ip}: {e}") from None
+        finally:
+            done.set()
+            if stop:
+                stop.cancel()
+            if r is not None:
+                r.close()
+            conn.close()
     raise HelperError(NOT_RUNNING)  # unreachable: the second attempt returns or raises
 
 
@@ -312,6 +537,36 @@ def binary(name: str) -> Path:
     return exe
 
 
+def _verify_binary(vm: str, exe: Path, guest_path: str, kind: str) -> None:
+    """Confirm the transferred helper binary's SHA-256 in the guest before starting it."""
+    expected = hashlib.sha256(exe.read_bytes()).hexdigest()
+    got = ""
+    try:
+        if kind == "windows":
+            q = guest_path.replace("'", "''")
+            got = _ps(vm, f"(Get-FileHash -Algorithm SHA256 -LiteralPath '{q}').Hash", 60).lower()
+        elif kind in ("linux", "macos"):
+            cmd = ["sha256sum", guest_path] if kind == "linux" else ["shasum", "-a", "256", guest_path]
+            r = utm.execute(vm, cmd, 60)
+            if r.exit_code == 0 and r.stdout.split():
+                got = r.stdout.split()[0].lower()
+        else:
+            raise ValueError(f"unknown guest kind: {kind!r}")
+    except utm.UtmError:
+        got = ""
+    if got == expected:
+        return
+    try:
+        if kind == "windows":
+            q = guest_path.replace("'", "''")
+            _ps(vm, f"Remove-Item -LiteralPath '{q}' -Force -ErrorAction SilentlyContinue", 30)
+        else:
+            utm.execute(vm, ["rm", "-f", guest_path], 30)
+    except utm.UtmError:
+        pass
+    raise utm.UtmError("helper binary changed in transit (SHA-256 mismatch); not starting it")
+
+
 def uninstall_helper(vm: str) -> str:
     _conn.pop(vm, None)
     if is_mac(vm):
@@ -322,6 +577,10 @@ def uninstall_helper(vm: str) -> str:
             raise utm.UtmError(f"uninstall failed: {out[:200]!r}")
     else:
         _sh(vm, _LINUX_UNINSTALL.format(dir=LINUX_DIR, unit=UNIT, port=PORT), "uninstall")
+    uuid = utm.find(vm).id
+    for k in (vm, uuid):  # _conn is keyed by whatever name or id the caller used
+        _conn.pop(k, None)
+    _drop_pin(uuid)
     return "uninstalled: helper stopped, task/unit/agent, firewall rule and files removed"
 
 
@@ -333,10 +592,13 @@ def _install_linux(vm: str) -> str:
     exe = binary(f"utm-helper-linux-{arch}")
     _conn.pop(vm, None)
     _sh(vm, _LINUX_PREPARE.format(dir=LINUX_DIR, unit=UNIT), "preparing the guest")
-    transfer.transfer(vm, exe, LINUX_DIR + "/utm-helper", upload=False)
+    guest_path = LINUX_DIR + "/utm-helper"
+    transfer.transfer(vm, exe, guest_path, upload=False)
+    _verify_binary(vm, exe, guest_path, "linux")
     _sh(vm, _LINUX_START.format(dir=LINUX_DIR, unit=UNIT), "starting the helper")
     host = transfer.host_ip_facing(transfer.guest_ipv4(vm))
     _sh(vm, _LINUX_FIREWALL.format(dir=LINUX_DIR, host=host, port=PORT), "opening the firewall")
+    _pin_installed(vm)
     return _await_helper(vm, "root")
 
 
@@ -344,13 +606,20 @@ def _install_macos(vm: str) -> str:
     arch = {"arm64": "arm64", "x86_64": "x64"}.get(utm.execute(vm, ["uname", "-m"], 15).stdout.strip())
     if arch is None:
         raise utm.UtmError("unsupported guest architecture: arm64 or x86_64 only")
-    exe = binary(f"utm-helper-macos-{arch}")
-    _conn.pop(vm, None)
-    _sh(vm, _MAC_PREPARE.format(dir=MAC_DIR, label=MAC_LABEL), "preparing the guest")
-    home = utm.execute(vm, ["sh", "-c", 'printf %s "$HOME"'], 15).stdout.strip()
-    transfer.transfer(vm, exe, home + "/Library/Application Support/utm-mcp/utm-helper", upload=False)
-    _sh(vm, _MAC_SIGN.format(dir=MAC_DIR), "signing the helper")
+    src = binary(f"utm-helper-macos-{arch}")
+    exe = macsign.signed_copy(src)
+    try:
+        _conn.pop(vm, None)
+        _sh(vm, _MAC_PREPARE.format(dir=MAC_DIR, label=MAC_LABEL), "preparing the guest")
+        home = utm.execute(vm, ["sh", "-c", 'printf %s "$HOME"'], 15).stdout.strip()
+        guest_path = home + "/Library/Application Support/utm-mcp/utm-helper"
+        transfer.transfer(vm, exe, guest_path, upload=False)
+        _verify_binary(vm, exe, guest_path, "macos")
+    finally:
+        if exe != src:
+            exe.unlink(missing_ok=True)
     _sh(vm, _MAC_START.format(dir=MAC_DIR, label=MAC_LABEL), "starting the helper")
+    _pin_installed(vm)
     return _await_helper(vm, "the user")
 
 
@@ -363,11 +632,13 @@ def install_helper(vm: str) -> str:
     arch = "arm64" if _ps(vm, "(Get-CimInstance Win32_Processor).Architecture", 15) == "12" else "x64"
     exe = binary(f"utm-helper-{arch}.exe")
     _conn.pop(vm, None)
-    out = _ps(vm, _PREPARE.format(dir=DIR, task=TASK, token=secrets.token_hex(32)), 60)
+    out = _ps(vm, _PREPARE.format(dir=DIR, task=TASK), 60)
     if out != "ok":
         raise utm.UtmError(f"preparing the guest failed: {out[:200]!r}")
     transfer.transfer(vm, exe, EXE, upload=False)
+    _verify_binary(vm, exe, EXE, "windows")
     _ps(vm, _START.format(port=PORT, exe=EXE, task=TASK), 60)
+    _pin_installed(vm)
     return _await_helper(vm, "SYSTEM")
 
 

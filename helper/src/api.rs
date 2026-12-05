@@ -1,14 +1,22 @@
 //! HTTP plumbing shared by every endpoint: errors as JSON, query parsing, body parsing, replies.
 
 use std::collections::HashMap;
-use std::io::Read;
 
+use bytes::Bytes;
 use desktop_kit::Error;
+use http_body_util::Full;
+use hyper::header::{HeaderName, HeaderValue, CONTENT_TYPE};
+use hyper::{Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
-use tiny_http::{Header, Request, Response};
 
-const MAX_BODY: u64 = 16 << 20;
+pub const MAX_BODY: usize = 16 << 20;
+
+pub struct Req {
+    pub method: Method,
+    pub url: String,
+    pub body: Bytes,
+}
 
 #[derive(Debug)]
 pub struct ApiErr(pub u16, pub Value);
@@ -80,41 +88,34 @@ fn decode(s: &str) -> String {
 }
 
 /// The request body as `T`; an empty body counts as `{}`.
-pub fn body<T: DeserializeOwned>(req: &mut Request) -> Res<T> {
-    let mut raw = Vec::new();
-    req.as_reader()
-        .take(MAX_BODY + 1)
-        .read_to_end(&mut raw)
-        .map_err(|e| bad(format!("cannot read the body: {e}")))?;
-    if raw.len() as u64 > MAX_BODY {
-        return Err(ApiErr::msg(413, "body too large"));
-    }
-    if raw.iter().all(u8::is_ascii_whitespace) {
-        raw = b"{}".to_vec();
-    }
-    serde_json::from_slice(&raw).map_err(|e| bad(format!("bad JSON body: {e}")))
+pub fn body<T: DeserializeOwned>(req: &Req) -> Res<T> {
+    let raw: &[u8] = if req.body.iter().all(u8::is_ascii_whitespace) {
+        b"{}"
+    } else {
+        &req.body
+    };
+    serde_json::from_slice(raw).map_err(|e| bad(format!("bad JSON body: {e}")))
 }
 
-fn header(k: &str, v: &str) -> Option<Header> {
-    Header::from_bytes(k.as_bytes(), v.as_bytes()).ok()
-}
-
-pub fn respond(req: Request, reply: Res<Reply>) {
+pub fn response(reply: Res<Reply>) -> Response<Full<Bytes>> {
     let (code, content_type, data, extra) = match reply {
         Ok(Reply::Json(v)) => (200, "application/json", v.to_string().into_bytes(), vec![]),
         Ok(Reply::Png { data, headers }) => (200, "image/png", data, headers),
         Err(ApiErr(code, v)) => (code, "application/json", v.to_string().into_bytes(), vec![]),
     };
-    let mut resp = Response::from_data(data).with_status_code(code);
-    if let Some(h) = header("Content-Type", content_type) {
-        resp.add_header(h);
-    }
+    let mut resp = Response::new(Full::new(Bytes::from(data)));
+    *resp.status_mut() = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     for (k, v) in &extra {
-        if let Some(h) = header(k, v) {
-            resp.add_header(h);
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            resp.headers_mut().append(name, val);
         }
     }
-    let _ = req.respond(resp);
+    resp
 }
 
 #[cfg(test)]

@@ -137,12 +137,12 @@ async def vm_reboot(vm: str, timeout: int = 300) -> dict:
         except utm.UtmError:
             pass  # the guest can go down before the agent answers; the status loop below decides
     start, forced = _now(), False
-    while (await asyncio.to_thread(utm.find, vm)).status != "stopped":
+    while (found := await asyncio.to_thread(utm.find, vm)).status != "stopped":
         if not forced and _now() - start > 120:
             await asyncio.to_thread(utm.stop, vm, "force")
             forced = True
         await asyncio.sleep(2)
-    guest._conn.pop(vm, None)
+    guest.forget(found.id)
     await asyncio.to_thread(utm.start, vm)
     return {**await vm_ready(vm, timeout=timeout), "forced_off": forced}
 
@@ -224,14 +224,19 @@ async def vm_tail(vm: str, path: str, lines: int = 100) -> str:
     """The last `lines` lines of a guest text file (a job log, a service log, /var/log/syslog), at
     most 256 KB. Windows reads it as UTF-8. Runs through the guest agent, no helper needed."""
     n = _int("lines", lines, 1, 100_000)
-    if await asyncio.to_thread(guest.is_windows, vm):
+    if await asyncio.to_thread(guest.is_mac, vm):
+        # Apple-backend guests run over _ssh's 1 MiB cap; bound bytes in-guest within MAX_TAIL_BYTES.
+        script = 'set -o pipefail; tail -c "$3" -- "$2" | tail -n "$1"'  # macOS /bin/sh is bash: pipefail keeps a missing file an error
+        argv = ["/bin/sh", "-c", script, "sh", str(n), path, str(MAX_TAIL_BYTES)]
+    elif await asyncio.to_thread(guest.is_windows, vm):
         out = await _ps(vm, f"Get-Content -LiteralPath {_ps_str(path)} -Tail {n} -Encoding UTF8", 60)
+        return out[-MAX_TAIL_BYTES:]
     else:
-        r = await asyncio.to_thread(utm.execute, vm, ["tail", "-n", str(n), "--", path], 60)
-        if r.exit_code != 0:
-            raise utm.UtmError(f"tail failed (exit {r.exit_code}): {r.stderr.strip()[:300]}")
-        out = r.stdout
-    return out[-MAX_TAIL_BYTES:]
+        argv = ["tail", "-n", str(n), "--", path]
+    r = await asyncio.to_thread(utm.execute, vm, argv, 60)
+    if r.exit_code != 0:
+        raise utm.UtmError(f"tail failed (exit {r.exit_code}): {r.stderr.strip()[:300]}")
+    return r.stdout[-MAX_TAIL_BYTES:]
 
 
 async def vm_close(

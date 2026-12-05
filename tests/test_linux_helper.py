@@ -1,9 +1,14 @@
 import hashlib
+import ssl
 import urllib.error
+from pathlib import Path
 
 import pytest
 
 from utm_mcp import guest, transfer, utm
+
+_FIXTURE_CERT = (Path(__file__).parent / "fixtures" / "helper-cert.pem").read_text()
+_FIXTURE_FP = hashlib.sha256(ssl.PEM_cert_to_DER_cert(_FIXTURE_CERT)).hexdigest()
 
 
 @pytest.fixture
@@ -14,12 +19,18 @@ def linux(monkeypatch, tmp_path):
         seen["argv"].append(argv)
         if argv[0] == "uname":
             return utm.ExecResult(0, seen["machine"], "", False)
-        if argv[0] == "cat":
+        if argv == ["cat", "/var/lib/utm-mcp/token"]:
             return utm.ExecResult(*seen.get("cat", (0, "tok\n", "", False)))
+        if argv == ["cat", "/var/lib/utm-mcp/cert.pem"]:
+            return utm.ExecResult(*seen.get("cert", (0, _FIXTURE_CERT, "", False)))
+        if argv[0] == "sha256sum":
+            return utm.ExecResult(0, f"{hashlib.sha256(b'elf').hexdigest()}  {argv[1]}\n", "", False)
         return utm.ExecResult(0, "ok\n", "", False)
 
     for name in ("utm-helper-linux-arm64", "utm-helper-linux-x64"):
         (tmp_path / name).write_bytes(b"elf")
+    monkeypatch.setattr(utm, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(utm, "find", lambda vm: utm.Vm("uuid-linux", vm, "started", "qemu"))
     monkeypatch.setattr(utm, "execute", execute)
     monkeypatch.setattr(guest, "is_windows", lambda vm: False)
     monkeypatch.setattr(guest, "BIN", tmp_path)
@@ -31,9 +42,10 @@ def linux(monkeypatch, tmp_path):
 
 
 def test_connect_reads_the_linux_token_file(linux, monkeypatch):
+    guest._set_pin("uuid-linux", _FIXTURE_FP)
     monkeypatch.setattr(transfer, "guest_ipv4", lambda vm: "10.0.0.5")
-    assert guest._connect("vm") == ("10.0.0.5", "tok")
-    assert linux["argv"] == [["cat", "/var/lib/utm-mcp/token"]]
+    assert guest._connect("vm") == ("10.0.0.5", "tok", _FIXTURE_FP)
+    assert linux["argv"] == [["cat", "/var/lib/utm-mcp/token"], ["cat", "/var/lib/utm-mcp/cert.pem"]]
 
 
 def test_connect_without_a_token_says_to_install(linux):
@@ -150,11 +162,19 @@ def test_uninstall_linux_removes_unit_firewall_and_files(linux):
 
 def test_uninstall_windows_removes_task_rule_and_folder(linux, monkeypatch):
     monkeypatch.setattr(guest, "is_windows", lambda vm: True)
-    guest._conn["vm"] = ("1.2.3.4", "t")
+    guest._conn["vm"] = ("1.2.3.4", "t", "fp")
     assert guest.uninstall_helper("vm").startswith("uninstalled")
     script = linux["argv"][-1][-1]
-    for part in ("Unregister-ScheduledTask -TaskName 'utm-mcp-helper'", "Remove-NetFirewallRule", "Stop-Process -Name utm-helper", r"Remove-Item -Recurse -Force 'C:\ProgramData\utm-mcp'"):
+    for part in (
+        "Unregister-ScheduledTask -TaskName 'utm-mcp-helper'",
+        "Remove-NetFirewallRule",
+        "Stop-Process -Name utm-helper",
+        "ReparsePoint",
+        r"[IO.Directory]::Delete('C:\ProgramData\utm-mcp', $false)",
+        r'cmd /c rd /s /q "C:\ProgramData\utm-mcp"',
+    ):
         assert part in script
+    assert "Remove-Item -Recurse" not in script
     assert "vm" not in guest._conn
 
 

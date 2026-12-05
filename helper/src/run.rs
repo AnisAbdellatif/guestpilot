@@ -84,15 +84,22 @@ pub fn who(name: &str) -> Res<Who> {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn identity(who: Who) -> Res<token::Identity> {
+    // the kit keeps root's env for `Admin` to the session's checked display vars
+    token::for_session(who).map_err(check::token_err)
+}
+
 pub fn run(r: RunReq) -> Res<Value> {
     if r.argv.is_empty() {
         return Err(bad("argv must name an executable"));
     }
+    let timeout = check::timeout_ms(r.timeout_ms, 3_600_000)?;
     #[cfg(windows)]
     let tok = token::for_session(who(&r.who)?, session::current_session_id())
         .map_err(check::token_err)?;
     #[cfg(unix)]
-    let tok = token::for_session(who(&r.who)?).map_err(check::token_err)?;
+    let tok = identity(who(&r.who)?)?;
     let mut child = spawn::spawn(Spawn {
         token: &tok,
         argv: &r.argv,
@@ -105,7 +112,7 @@ pub fn run(r: RunReq) -> Res<Value> {
         return Ok(json!({ "pid": child.pid }));
     };
     let (out, err) = (Capture::start(out_r), Capture::start(err_r));
-    let code = child.wait(Duration::from_millis(r.timeout_ms));
+    let code = child.wait(Duration::from_millis(timeout));
     let timed_out = code.is_none();
     if !timed_out {
         // a grandchild holding the pipe open must not hang the reply

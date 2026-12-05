@@ -10,8 +10,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::api::{ApiErr, Res};
-use crate::check;
 use crate::closebtn::{self, Dialog};
+use crate::{check, ps};
 
 const POLL: Duration = Duration::from_millis(200);
 const CLICK_AGAIN: Duration = Duration::from_millis(1500);
@@ -94,6 +94,25 @@ fn dialog_json(s: &Seen) -> Value {
     json!({ "hwnd": s.hwnd, "title": s.title, "clicked": s.clicked })
 }
 
+#[cfg(target_os = "linux")]
+fn proc_uid(pid: u32) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(format!("/proc/{pid}"))
+        .ok()
+        .map(|m| m.uid())
+}
+
+fn allow_kill(pid: u32, chain: &[u32], owner_check: Option<(Option<u32>, Option<u32>)>) -> bool {
+    if check::kill_guard(pid, false, chain).is_err() {
+        return false;
+    }
+    match owner_check {
+        None => true,
+        Some((Some(proc_uid), Some(session_uid))) => proc_uid == session_uid,
+        Some(_) => false,
+    }
+}
+
 pub fn close(r: CloseReq) -> Res<Value> {
     let sel = check::close_selector(r.hwnd, r.pid, r.process.as_deref())?;
     let timeout = check::close_timeout(r.timeout_ms)?;
@@ -173,11 +192,24 @@ pub fn close(r: CloseReq) -> Res<Value> {
             .filter(|w| initial.contains(&w.hwnd))
             .map(|w| w.pid)
             .collect();
-        for pid in victims.into_iter().filter(|&p| p != std::process::id()) {
-            match process::kill(pid, false) {
-                Ok(()) => killed.push(pid),
-                Err(Error::NotFound(_)) => {}
-                Err(e) => return Err(e.into()),
+        if !victims.is_empty() {
+            let rows: Vec<(u32, u32)> = process::list()?.iter().map(|p| (p.pid, p.ppid)).collect();
+            let chain = ps::ancestry(&rows, std::process::id());
+            #[cfg(target_os = "linux")]
+            let session_uid = desktop_kit::session::graphical().map(|g| g.uid);
+            for pid in victims {
+                #[cfg(target_os = "linux")]
+                let owner = Some((proc_uid(pid), session_uid));
+                #[cfg(not(target_os = "linux"))]
+                let owner = None;
+                if !allow_kill(pid, &chain, owner) {
+                    continue;
+                }
+                match process::kill(pid, false) {
+                    Ok(()) => killed.push(pid),
+                    Err(Error::NotFound(_)) => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
         std::thread::sleep(POLL);
@@ -191,4 +223,28 @@ pub fn close(r: CloseReq) -> Res<Value> {
     let left: Vec<i64> = still.iter().map(|w| w.hwnd).collect();
     let dialogs: Vec<Value> = seen.iter().map(dialog_json).collect();
     Ok(json!({ "closed": closed, "dialogs": dialogs, "killed": killed, "left": left }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_kill_enforces_guard_and_optional_owner() {
+        let chain = [100, 50, 10];
+        for bad in [0, 4, 100, 50] {
+            assert!(!allow_kill(bad, &chain, None), "pid {bad}");
+            assert!(
+                !allow_kill(bad, &chain, Some((Some(1000), Some(1000)))),
+                "pid {bad} with matching owner"
+            );
+        }
+        // Ancestor above supervisor is allowed when tree=false (matches ps/kill).
+        assert!(allow_kill(10, &chain, None));
+        assert!(allow_kill(777, &chain, None));
+        assert!(allow_kill(777, &chain, Some((Some(1000), Some(1000)))));
+        assert!(!allow_kill(777, &chain, Some((Some(0), Some(1000)))));
+        assert!(!allow_kill(777, &chain, Some((Some(1000), None))));
+        assert!(!allow_kill(777, &chain, Some((None, Some(1000)))));
+    }
 }
