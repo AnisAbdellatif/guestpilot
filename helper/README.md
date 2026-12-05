@@ -2,7 +2,7 @@
 
 In-guest helper for Windows guests of [utm-mcp](../README.md). Rust, `utm-helper.exe`, one binary per
 architecture (arm64, x64). The OS work (capture, UI Automation, tokens, UAC, desktops) lives in the
-public crate [desktop-kit](https://github.com/AnisAbdellatif/desktop-kit) (git tag `v0.6.0-beta.1`, features
+public crate [desktop-kit](https://github.com/AnisAbdellatif/desktop-kit) (git tag `v0.6.0-beta.2`, features
 `uac`); this crate is only the HTTPS shell around it: auth, routing, JSON, status codes.
 
 ## Process model
@@ -132,9 +132,9 @@ Same binary layout and API, one static musl binary per arch (`utm-helper-linux-{
   reads `session::graphical()` (active local x11/wayland login); a changed session id restarts the
   `--session` child, which runs as root with an `env_clear()`ed environment holding only the session's
   `DISPLAY XAUTHORITY XDG_SESSION_TYPE WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS` plus `PATH`,
-  each validated first (`sessenv.rs`): `DISPLAY` local `:N[.M]` only, the bus exactly `/run/user/<uid>/bus`,
+  each validated first (desktop-kit `Graphical::display_env`): `DISPLAY` local `:N[.M]` only, the bus exactly `/run/user/<uid>/bus`,
   `XDG_RUNTIME_DIR` the real `/run/user/<uid>` owned by the user, and the Xauthority file (no symlink, owned
-  by the user, ≤ 64 KB) copied to `/run/utm-mcp/xauth-<uid>` (0600 root). `as=admin` gets the same checks.
+  by the user, ≤ 64 KB) copied to `/run/desktop-kit/xauth-<uid>` (0600 root). `as=admin` (the kit's `for_session(Admin)`) gets the same checks plus plain locale names and root's `PATH`.
   With no graphical login a child still runs. Same quick-death back-off as Windows.
 - Files under `/var/lib/utm-mcp` (0700 root): `utm-helper`, `token`, `cert.pem`, `key.pem`, `jobs/`.
 - `/ui/tree` and `/ui/act` use AT-SPI; `/uac` answers 422 `/uac needs Windows`.

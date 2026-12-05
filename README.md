@@ -68,7 +68,7 @@ guest agent or QEMU monitor.
   subnet. The host calls it with `Authorization: Bearer <token>`, over TLS pinned to the helper's
   self-signed certificate (see [Security](#security)). Endpoints, process model and
   security notes: [`helper/README.md`](helper/README.md). The OS work is the public crate
-  [desktop-kit](https://github.com/AnisAbdellatif/desktop-kit) (git tag `v0.6.0-beta.1`), which `helper/`
+  [desktop-kit](https://github.com/AnisAbdellatif/desktop-kit) (git tag `v0.6.0-beta.2`), which `helper/`
   fetches from GitHub at build time.
   - The task runs `utm-helper.exe --supervise` (session 0), which keeps a `--session` child alive
     in the console user's session and respawns it when it dies or the session changes.
@@ -102,7 +102,7 @@ guest agent or QEMU monitor.
   unit `utm-mcp-helper` (root, `Restart=always`), whose `--supervise` process keeps a `--session`
   child with the graphical session's `DISPLAY`/`XAUTHORITY`. Those variables are checked before root uses them
   (local display only, the user's own bus and runtime dir); the Xauthority cookie is copied to a root-only file
-  in `/run/utm-mcp`. Targets X11 (tested on Xubuntu/XFCE).
+  in `/run/desktop-kit`. Targets X11 (tested on Xubuntu/XFCE).
   - Works: `vm_run_user` (`as_`: `user` = the session user with their desktop env, `admin` = root
     with that env, `system` = root without a desktop), jobs, `vm_ps`/`vm_kill`, `vm_clipboard`/`vm_paste`,
     `vm_info`, `vm_wait` (except `for_="uac"`), and on X11 `vm_screenshot` (incl. `hwnd`),
