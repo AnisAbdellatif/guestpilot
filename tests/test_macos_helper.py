@@ -1,5 +1,6 @@
 import hashlib
 import ssl
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -60,6 +61,29 @@ def test_install_removes_the_old_agent_first_and_ignores_its_failure(mac, monkey
     assert "installed" in guest.install_helper("vm")
     legacy = next(i for i, x in enumerate(scripts) if "com.utm-mcp.helper" in x)
     assert legacy < next(i for i, x in enumerate(scripts) if "/dev/urandom" in x) and "pkill -x utm-helper" in scripts[legacy]
+
+
+def test_upgrade_preserves_current_jobs_and_uninstall_removes_them(mac, monkeypatch, tmp_path):
+    current, legacy = tmp_path / "guestpilot-jobs", tmp_path / "utm-mcp-jobs"
+    for path in (current, legacy):
+        path.mkdir()
+        (path / "sentinel").write_bytes(b"job history")
+    execute = vms.execute
+
+    def isolated_cleanup(vm, argv, timeout=60):
+        if argv[:2] == ["/bin/sh", "-c"]:
+            for line in argv[2].splitlines():
+                if line.startswith("j="):
+                    line = line.replace("/private/tmp/guestpilot-jobs", str(current)).replace("/private/tmp/utm-mcp-jobs", str(legacy))
+                    subprocess.run(["/bin/sh", "-c", line + "; echo ok"], check=True, capture_output=True)
+        return execute(vm, argv, timeout)
+
+    monkeypatch.setattr(vms, "execute", isolated_cleanup)
+    guest.install_helper("vm")
+    assert (current / "sentinel").read_bytes() == b"job history"
+    assert not legacy.exists()
+    guest.uninstall_helper("vm")
+    assert not current.exists()
 
 
 def test_install_x64(mac):
