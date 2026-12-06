@@ -151,3 +151,11 @@ def test_clean_uses_lock_and_path_guard(monkeypatch):
 
     with pytest.raises(SystemExit):
         win_run.main(["clean", "-1"])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="run.ps1 runs on Windows guests only")
+def test_run_ps1_pester():
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-Command",
+                        f"Invoke-Pester -Path '{ROOT / 'scripts' / 'windows' / 'run.Tests.ps1'}' -EnableExit"],
+                       capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout + r.stderr
