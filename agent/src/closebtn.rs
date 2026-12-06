@@ -64,16 +64,6 @@ pub fn inside(tree: &Value) -> Vec<Dialog> {
     out
 }
 
-/// A window of its own (Win32 MessageBox, TaskDialog) is a prompt when it has buttons.
-pub fn whole(tree: &Value) -> Option<Dialog> {
-    let mut b = Vec::new();
-    buttons(tree, &mut b);
-    (!b.is_empty()).then(|| Dialog {
-        title: text(tree, "name").into(),
-        buttons: b,
-    })
-}
-
 /// AutomationIds first, because they don't change with the display language: WinUI
 /// ContentDialog `SecondaryButton`, Win32 `CommandButton_7` / `7` (IDNO); then names.
 pub fn pick_discard(buttons: &[Button]) -> Option<usize> {
@@ -138,22 +128,6 @@ mod tests {
         let mut tree = notepad();
         strip_dialog(&mut tree);
         assert!(inside(&tree).is_empty());
-        assert!(whole(&notepad()).is_some_and(|d| d.buttons.iter().any(|b| b.name == "Settings")));
-        assert!(
-            whole(&serde_json::json!({ "role": "Window", "children": [{ "role": "Edit" }] }))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn a_dialog_window_of_its_own_yields_all_its_buttons() {
-        let tree = serde_json::json!({ "role": "Window", "name": "Notepad", "children": [
-            { "role": "Text", "name": "Save changes?" },
-            { "role": "Button", "name": "Save", "id": "CommandButton_6" },
-            { "role": "Button", "name": "Don't Save", "id": "CommandButton_7" },
-        ]});
-        let d = whole(&tree).unwrap();
-        assert_eq!(pick_discard(&d.buttons), Some(1));
     }
 
     #[test]
@@ -182,16 +156,13 @@ mod tests {
     }
 
     #[test]
-    fn a_linux_prompt_is_a_separate_window_with_its_buttons() {
-        let tree = serde_json::json!({ "role": "Window", "name": "Question", "children": [
-            { "role": "Text", "name": "Save the changes before closing?" },
-            { "role": "Button", "name": "Cancel" },
-            { "role": "Button", "name": "Save As\u{2026}" },
-            { "role": "Button", "name": "Close without Saving" },
-        ]});
-        let d = whole(&tree).unwrap();
-        assert_eq!(d.title, "Question");
-        assert_eq!(pick_discard(&d.buttons), Some(2));
+    fn a_linux_prompt_picks_close_without_saving() {
+        let buttons = [
+            b("Cancel", ""),
+            b("Save As\u{2026}", ""),
+            b("Close without Saving", ""),
+        ];
+        assert_eq!(pick_discard(&buttons), Some(2));
     }
 
     #[test]
