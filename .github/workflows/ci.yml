@@ -37,6 +37,11 @@ jobs:
         with:
           workspaces: agent
       - run: cargo install cargo-xwin --locked
+      # ring's build script (cc-rs) needs unversioned llvm-ar for the MSVC target
+      - run: |
+          sudo apt-get install -y --no-install-recommends llvm
+          d=$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -1); test -x "$d/llvm-ar"
+          echo "$d" >> "$GITHUB_PATH"
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --target aarch64-unknown-linux-musl -- -D warnings
