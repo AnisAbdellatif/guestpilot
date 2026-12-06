@@ -291,14 +291,14 @@ def unix_qmp_server(monkeypatch, vm_id: str, reported_uuid: str, extra_replies: 
 def test_qmp_unix_socket_verifies_uuid_before_sending_commands(monkeypatch):
     vm_id = "20D816EE-5E86-4907-8FE6-6B0014C9DBBB"
     with unix_qmp_server(monkeypatch, vm_id, vm_id.lower(), [{"return": {"status": "running"}}]) as seen:
-        res = qmp.execute(vm_id, "query-status")
+        res = qmp._socket_run(vm_id, [("query-status", {})])
         assert res == {"status": "running"}
         assert [m["execute"] for m in seen] == ["qmp_capabilities", "query-uuid", "query-status"]
 
     other_uuid = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
     with unix_qmp_server(monkeypatch, vm_id, other_uuid, [{"return": {}}]) as seen:
         with pytest.raises(qmp.QmpError, match=f"answers for VM {other_uuid}, expected {vm_id}"):
-            qmp.execute(vm_id, "send-key", {"keys": []})
+            qmp._socket_run(vm_id, [("send-key", {"keys": []})])
         assert [m["execute"] for m in seen] == ["qmp_capabilities", "query-uuid"]
 
 
