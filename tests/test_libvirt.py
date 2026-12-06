@@ -78,15 +78,15 @@ def test_list_vms_batches_dominfo_across_domains():
     ]
 
 
-def test_list_vms_empty_and_rejects_unsafe_names():
+def test_list_vms_empty_and_odd_names_are_asked_one_by_one():
     b_empty = backend(["\n"])
     assert b_empty.list_vms() == [] and len(b_empty.calls) == 1
 
-    for bad in ("vm'1", 'vm"1', "vm\x00", "vm\t1"):
-        b = backend([f"{bad}\n"])
-        with pytest.raises(VmError, match="unsupported character"):
-            b.list_vms()
-        assert len(b.calls) == 1
+    # a quote or control character cannot go through virsh's stdin parser: that domain is asked by argv, the rest still batched
+    b = backend(["web\nit's\n", "Name: it's\nUUID: u2\nState: running\n", "Name: web\nUUID: u1\nState: shut off\n"])
+    got = b.list_vms()
+    assert [(v.id, v.name, v.status) for v in got] == [("u1", "web", "stopped"), ("u2", "it's", "started")]
+    assert b.calls == [(("list", "--all", "--name"), None), (("dominfo", "it's"), None), ((), "dominfo 'web'\n")]
 
 
 def test_ips_keeps_routable_addresses_only():
