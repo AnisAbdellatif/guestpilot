@@ -1,10 +1,10 @@
-import fcntl
 import multiprocessing
 from pathlib import Path
 
 import pytest
 
 from guestpilot import guest, utm
+from helpers import assert_private
 
 
 def _pin_process(state, conn, first, drop):
@@ -20,18 +20,18 @@ def _pin_process(state, conn, first, drop):
 
         guest._load_pins = paused_load
     else:
-        flock = fcntl.flock
+        lock = guest._lock_file
 
-        def observed_flock(fd, operation):
+        def observed_lock(f, block=True):
             try:
-                flock(fd, operation | fcntl.LOCK_NB)
+                lock(f, block=False)
             except BlockingIOError:
                 conn.send("blocked")
-                flock(fd, operation)
+                lock(f)
             else:
                 conn.send("unblocked")
 
-        fcntl.flock = observed_flock
+        guest._lock_file = observed_lock
     if drop:
         guest._drop_pin("remove")
     else:
@@ -77,7 +77,7 @@ def test_pin_writers_serialize_across_processes(monkeypatch, tmp_path, drop):
     expected = {"first": "a"} if drop else {"remove": "old", "first": "a", "second": "b"}
     assert guest._load_pins() == expected
     assert (tmp_path / "helper-pins.lock").stat().st_ino == lock_inode
-    assert (tmp_path / "helper-pins.json").stat().st_mode & 0o777 == 0o600
+    assert_private(tmp_path / "helper-pins.json")
 
 
 def test_pin_writer_releases_locks_on_exception(monkeypatch, tmp_path):
@@ -92,6 +92,6 @@ def test_pin_writer_releases_locks_on_exception(monkeypatch, tmp_path):
     assert guest._pins_lock.acquire(blocking=False)
     guest._pins_lock.release()
     with (tmp_path / "helper-pins.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        guest._lock_file(lock, block=False)
     guest._set_pin("working", "b")
     assert guest._load_pins() == {"working": "b"}

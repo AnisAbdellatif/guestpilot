@@ -6,6 +6,7 @@ import json
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import urllib.error
@@ -15,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from guestpilot import qmp, server, transfer, utm
+from helpers import short_tmpdir, unix_sockets
 
 
 def test_execute_qemu_passes_input_via_env_not_argv(monkeypatch):
@@ -75,11 +77,11 @@ def test_execute_apple_and_capped_write_input_to_stdin(monkeypatch, tmp_path):
         assert "secret-line" not in " ".join(seen["cmd"])
         assert "HostKeyAlias=utm-uuid-mac" in seen["cmd"]
 
-    cat_res = utm._capped(["cat"], 5, b"hello\nworld\n")
+    cat_res = utm._capped([sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"], 5, b"hello\nworld\n")
     assert (cat_res.exit_code, cat_res.stdout, cat_res.stderr, cat_res.timed_out) == (0, "hello\nworld\n", "", False)
 
     # Child exiting without reading stdin must not raise BrokenPipeError.
-    early = utm._capped(["sh", "-c", "echo nope >&2; exit 255"], 5, b"x" * 1024)
+    early = utm._capped([sys.executable, "-c", "import sys; sys.stderr.write('nope'); sys.exit(255)"], 5, b"x" * 1024)
     assert early.exit_code == 255 and "nope" in early.stderr
 
 
@@ -254,7 +256,7 @@ def test_ssh_pins_host_key_and_maps_changed_key_error(monkeypatch, tmp_path):
 
 @contextlib.contextmanager
 def unix_qmp_server(monkeypatch, vm_id: str, reported_uuid: str, extra_replies: list[dict]):
-    d = tempfile.mkdtemp(dir="/tmp")
+    d = short_tmpdir()
     monkeypatch.setattr(qmp, "SOCK_DIR", Path(d))
     sock_file = qmp.sock_path(vm_id)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -288,6 +290,7 @@ def unix_qmp_server(monkeypatch, vm_id: str, reported_uuid: str, extra_replies: 
         shutil.rmtree(d, ignore_errors=True)
 
 
+@unix_sockets
 def test_qmp_unix_socket_verifies_uuid_before_sending_commands(monkeypatch):
     vm_id = "20D816EE-5E86-4907-8FE6-6B0014C9DBBB"
     with unix_qmp_server(monkeypatch, vm_id, vm_id.lower(), [{"return": {"status": "running"}}]) as seen:
@@ -307,8 +310,9 @@ def test_qmp_sock_path_checks_and_qemu_arg(monkeypatch):
     digest = hashlib.sha256(vm_id.lower().encode()).hexdigest()[:16]
 
     monkeypatch.setattr(qmp, "SOCK_DIR", Path("/tmp/qmp"))
-    assert qmp.sock_path(vm_id) == Path(f"/tmp/qmp/q{digest}.sock")
-    assert qmp.qemu_arg(vm_id) == f"-qmp unix:/tmp/qmp/q{digest}.sock,server,nowait"
+    expected = Path("/tmp/qmp") / f"q{digest}.sock"
+    assert qmp.sock_path(vm_id) == expected
+    assert qmp.qemu_arg(vm_id) == f"-qmp unix:{expected},server,nowait"
 
     for bad_dir in ("/tmp/has space", "/tmp/has\ttab", "/tmp/has,comma"):
         monkeypatch.setattr(qmp, "SOCK_DIR", Path(bad_dir))

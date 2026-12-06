@@ -2,6 +2,7 @@ import asyncio
 import os
 import socket
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -10,6 +11,7 @@ import urllib.request
 import pytest
 
 from guestpilot import guest, ops, transfer, utm
+from helpers import posix_only
 
 
 def _raw_http(url: str, raw_request: bytes) -> int:
@@ -120,17 +122,17 @@ def test_serve_once_closes_idle_connections_on_exit(tmp_path):
 
 
 def test_capped_limits_output_returns_exit_code_and_enforces_timeout():
-    r_big = utm._capped(["sh", "-c", "head -c 3000000 /dev/zero"], 10)
+    r_big = utm._capped([sys.executable, "-c", "import sys; sys.stdout.buffer.write(bytes(3000000))"], 10)
     assert r_big.exit_code is None
     assert not r_big.timed_out
     assert len(r_big.stdout) <= (1 << 20)
     assert "truncated" in r_big.stderr
 
-    r_ok = utm._capped(["sh", "-c", "echo hi; exit 3"], 10)
+    r_ok = utm._capped([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'hi\\n'); sys.exit(3)"], 10)
     assert (r_ok.exit_code, r_ok.stdout, r_ok.stderr, r_ok.timed_out) == (3, "hi\n", "", False)
 
     t0 = time.monotonic()
-    r_to = utm._capped(["sh", "-c", "sleep 5"], 0.5)
+    r_to = utm._capped([sys.executable, "-c", "import time; time.sleep(5)"], 0.5)
     assert r_to.exit_code is None
     assert r_to.timed_out
     assert "timeout" in r_to.stderr
@@ -160,6 +162,7 @@ def test_ssh_disables_forwarding_and_keeps_host_key_options(monkeypatch, tmp_pat
     assert f"UserKnownHostsFile={tmp_path / 'known_hosts'}" in cmd
 
 
+@posix_only
 def test_curl_argv_posix_shape_and_non_root_exec(tmp_path):
     argv_get = transfer.curl_argv("/tmp/out", False)
     assert argv_get[:2] == ["/bin/sh", "-c"]
@@ -180,6 +183,7 @@ def test_curl_argv_posix_shape_and_non_root_exec(tmp_path):
         assert res_put.stdout.splitlines() == ["-sSf", "-K", "-", "-T", "/tmp/in"]
 
 
+@posix_only
 def test_curl_argv_posix_root_refuses_relative_and_user_symlinks(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -213,6 +217,7 @@ def test_curl_argv_posix_root_refuses_relative_and_user_symlinks(tmp_path):
         assert f"--reuid={os.geteuid()}" in dropped.stdout
 
 
+@posix_only
 def test_vm_tail_apple_backend_caps_output_in_guest(monkeypatch, tmp_path):
     big = tmp_path / "-n; huge.log"
     big.write_bytes(b"line\n" * 300_000)

@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from guestpilot import guest, macsign, transfer, utm, vms
+from helpers import posix_only
 
 _FIXTURE_CERT = (Path(__file__).parent / "fixtures" / "helper-cert.pem").read_text()
 
@@ -258,6 +259,7 @@ def test_installers_do_not_start_when_verify_fails(monkeypatch, tmp_path, os_kin
     assert not signed_copy_path.exists()
 
 
+@posix_only
 def test_mac_uninstall_cleans_jobs_dir_only_when_owned_and_not_symlink(tmp_path):
     script = guest._MAC_UNINSTALL.format(dir=guest.MAC_DIR, label=guest.MAC_LABEL, agent=guest.AGENT, jobs="/private/tmp/guestpilot-jobs")
     assert 'j=/private/tmp/guestpilot-jobs; [ -O "$j" ] && [ ! -L "$j" ] && rm -rf "$j"' in script
@@ -283,6 +285,7 @@ def test_mac_uninstall_cleans_jobs_dir_only_when_owned_and_not_symlink(tmp_path)
     assert r.stdout.strip() == "ok"
 
 
+@posix_only
 @pytest.mark.parametrize("fw_kind", ["ufw", "firewalld"])
 def test_linux_firewall_removes_stale_host_ip_rule_before_adding_new(tmp_path, fw_kind):
     state_dir = tmp_path / "guestpilot"
