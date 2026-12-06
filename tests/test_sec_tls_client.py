@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import http.server
 import json
@@ -171,7 +172,9 @@ def test_install_pins_cert_without_rotating(monkeypatch, tmp_path, os_kind):
         if argv[-1].endswith("cert.pem") or (argv[0] == "sh" and "cert.pem" in argv[2]):
             return utm.ExecResult(0, FIXTURE_CERT_PEM, "", False)
         if argv[0] == "powershell.exe":
-            if "Win32_Processor" in argv[-1]:
+            assert argv[:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+            script = base64.b64decode(argv[4]).decode("utf-16-le")
+            if "Win32_Processor" in script:
                 return utm.ExecResult(0, "12\n", "", False)
             return utm.ExecResult(0, "ok\n", "", False)
         return utm.ExecResult(0, "ok\n", "", False)
@@ -265,14 +268,17 @@ def test_rotate_runs_os_script_and_polls_until_fp_changes(monkeypatch, os_kind):
 
     guest._rotate("vm")
     assert len(calls) == 1
-    cmd_text = " ".join(calls[0])
-    assert "cert.pem" in cmd_text and "key.pem" in cmd_text and "token" in cmd_text
     if os_kind == "windows":
+        assert calls[0][:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+        cmd_text = base64.b64decode(calls[0][4]).decode("utf-16-le")
         assert "RandomNumberGenerator" in cmd_text and "Start-ScheduledTask" in cmd_text
-    elif os_kind == "linux":
-        assert "systemctl stop" in cmd_text and "systemctl start" in cmd_text
     else:
-        assert "launchctl kickstart -k" in cmd_text
+        cmd_text = " ".join(calls[0])
+        if os_kind == "linux":
+            assert "systemctl stop" in cmd_text and "systemctl start" in cmd_text
+        else:
+            assert "launchctl kickstart -k" in cmd_text
+    assert "cert.pem" in cmd_text and "key.pem" in cmd_text and "token" in cmd_text
 
 
 def test_rotate_timeout_raises_helper_error(monkeypatch):

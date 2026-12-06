@@ -4,8 +4,10 @@
 then dispatch to the backend that owns the VM, so callers never know which one it is.
 """
 
+import base64
 import os
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -85,8 +87,13 @@ def backends() -> list[Backend]:
 def check_snapshot(action: str, name: str) -> None:
     if action not in ("list", "create", "restore", "delete"):
         raise VmError("action must be list, create, restore or delete")
-    if action != "list" and not name:
-        raise VmError(f"{action} needs a snapshot name")
+    if action != "list":
+        if not name:
+            raise VmError(f"{action} needs a snapshot name")
+        if name.startswith("-"):
+            raise VmError("snapshot name must not start with '-'")
+        if any(unicodedata.category(c) == "Cc" for c in name):
+            raise VmError("snapshot name must not contain control characters")
 
 
 def check_stop(method: str) -> None:
@@ -147,6 +154,12 @@ def execute(vm: str, argv: list[str], timeout: float = 60, input: str | None = N
         raise VmError("argv must name an executable")
     v = find(vm)
     return backend_of(v).execute(v, argv, timeout, input)
+
+
+def run_powershell(vm: str, script: str, timeout: float = 60) -> ExecResult:
+    """Runs a PowerShell script through the guest agent; -EncodedCommand keeps values off the command line."""
+    enc = base64.b64encode(("[Console]::OutputEncoding = [Text.Encoding]::UTF8\n" + script).encode("utf-16-le")).decode()
+    return execute(vm, ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc], timeout)
 
 
 def snapshots(vm: str, action: str, name: str = "") -> str:

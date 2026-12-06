@@ -38,10 +38,55 @@ def agent(ret):
 
 
 def test_list_vms_maps_states_and_labels_the_host():
-    b = backend(["web\nold db\n\n", "Name: web\nUUID: u1\nState: running\n", "Name: old db\nUUID: u2\nState: shut off\n"])
+    b = backend(["web\nold db\n\n", "Name: web\nUUID: u1\nState: running\nName: old db\nUUID: u2\nState: shut off\n"])
     got = b.list_vms()
     assert [(v.id, v.name, v.status, v.backend, v.host) for v in got] == [
         ("u1", "web", "started", "libvirt", "ts-homeserver"), ("u2", "old db", "stopped", "libvirt", "ts-homeserver")]
+    assert len(b.calls) == 2
+
+
+def test_list_vms_batches_dominfo_across_domains():
+    names = "web\nold db\nwin 11\n\n"
+    dominfo = (
+        "virsh # \r<dominfo 'web'\n"
+        "Id:             1\n"
+        "Name:           web\n"
+        "UUID:           u1\n"
+        "State:          running\n\n"
+        "virsh # \r<dominfo 'old db'\n"
+        "Id:             -\n"
+        "Name:           old db\n"
+        "UUID:           u2\n"
+        "State:          shut off\n\n"
+        "virsh # \r<dominfo 'win 11'\n"
+        "Id:             4\n"
+        "Name:           win 11\n"
+        "UUID:           u3\n"
+        "State:          paused\n\n"
+        "virsh # \n"
+    )
+    b = backend([names, dominfo])
+    got = b.list_vms()
+    assert [(v.id, v.name, v.status, v.backend, v.host) for v in got] == [
+        ("u1", "web", "started", "libvirt", "ts-homeserver"),
+        ("u2", "old db", "stopped", "libvirt", "ts-homeserver"),
+        ("u3", "win 11", "paused", "libvirt", "ts-homeserver"),
+    ]
+    assert b.calls == [
+        (("list", "--all", "--name"), None),
+        ((), "dominfo 'web'\ndominfo 'old db'\ndominfo 'win 11'\n"),
+    ]
+
+
+def test_list_vms_empty_and_rejects_unsafe_names():
+    b_empty = backend(["\n"])
+    assert b_empty.list_vms() == [] and len(b_empty.calls) == 1
+
+    for bad in ("vm'1", 'vm"1', "vm\x00", "vm\t1"):
+        b = backend([f"{bad}\n"])
+        with pytest.raises(VmError, match="unsupported character"):
+            b.list_vms()
+        assert len(b.calls) == 1
 
 
 def test_ips_keeps_routable_addresses_only():
@@ -74,6 +119,15 @@ def test_snapshots_argv_and_validation():
                                        ("snapshot-revert", "uuid-1", "s1"), ("snapshot-delete", "uuid-1", "s1")]
     with pytest.raises(VmError, match="needs a snapshot name"):
         b.snapshots(VM, "create", "")
+
+
+@pytest.mark.parametrize("action", ["create", "restore", "delete"])
+@pytest.mark.parametrize("bad", ["-f", "--help", "s1\ns2", "s1\rs2", "s1\x00s2", "s1\x1b[31m", "s1\x7f"])
+def test_snapshots_reject_leading_dash_and_control_characters(action, bad):
+    b = backend([])
+    with pytest.raises(VmError):
+        b.snapshots(VM, action, bad)
+    assert b.calls == []
 
 
 def sent(call):

@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import ssl
 import urllib.error
@@ -165,7 +166,9 @@ def test_uninstall_windows_removes_task_rule_and_folder(linux, monkeypatch):
     monkeypatch.setattr(guest, "is_windows", lambda vm: True)
     guest._conn["vm"] = ("1.2.3.4", "t", "fp")
     assert guest.uninstall_helper("vm").startswith("uninstalled")
-    script = linux["argv"][-1][-1]
+    argv = linux["argv"][-1]
+    assert argv[:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+    script = base64.b64decode(argv[4]).decode("utf-16-le")
     for part in (
         "Unregister-ScheduledTask -TaskName 'guestpilot-agent'",
         "Remove-NetFirewallRule",
@@ -215,7 +218,8 @@ def test_install_windows_removes_the_old_agent_first_and_ignores_its_failure(lin
     scripts = []
 
     def execute(vm, argv, timeout=60):
-        script = argv[-1]
+        assert argv[:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+        script = base64.b64decode(argv[4]).decode("utf-16-le")
         scripts.append(script)
         if "Architecture" in script:
             return utm.ExecResult(0, "9", "", False)

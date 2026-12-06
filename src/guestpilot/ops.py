@@ -5,7 +5,6 @@ vm_events and vm_tail need only the guest agent. Plain async functions; server.p
 """
 
 import asyncio
-import base64
 import math
 import re
 import time
@@ -43,9 +42,7 @@ def _int(what: str, value: int, low: int, high: int) -> int:
 
 async def _ps(vm: str, script: str, timeout: float = 60) -> str:
     """Runs a PowerShell script as SYSTEM through the guest agent; -EncodedCommand keeps every value out of the command line."""
-    enc = base64.b64encode(("[Console]::OutputEncoding = [Text.Encoding]::UTF8\n" + script).encode("utf-16-le")).decode()
-    argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc]
-    r = await asyncio.to_thread(vms.execute, vm, argv, timeout)
+    r = await asyncio.to_thread(vms.run_powershell, vm, script, timeout)
     if r.timed_out:
         raise vms.VmError(f"guest powershell timed out after {timeout:g}s")
     if r.exit_code != 0:

@@ -74,15 +74,38 @@ class LibvirtBackend:
             raise VmError(f"the guest agent answered {len(out)} of {len(lines)} commands")
         return [_reply(x) for x in out]
 
-    # shortcut: one dominfo (an ssh round trip) per domain; a long list is slow, batch them if it hurts
     def list_vms(self) -> list[Vm]:
-        vms = []
-        for name in self._virsh("list", "--all", "--name").splitlines():
-            if not name.strip():
+        names = [n for n in self._virsh("list", "--all", "--name").splitlines() if n.strip()]
+        if not names:
+            return []
+        for name in names:
+            if any(c in ("'", '"') or ord(c) < 32 or ord(c) == 127 for c in name):
+                raise VmError(f"cannot query domain with unsupported character in name: {name!r}")
+        # single quotes: virsh's stdin parser (like _agent_line) handles spaces; quotes/control chars are refused above
+        cmds = "\n".join(f"dominfo '{n}'" for n in names) + "\n"
+        blocks: list[dict[str, str]] = []
+        cur: dict[str, str] = {}
+        # split on \n so echoed "virsh # \r<dominfo ...>" stays one prompt line instead of splitting at \r
+        for raw_line in self._virsh(input=cmds).split("\n"):
+            line = raw_line.rstrip("\r")
+            if line.startswith("virsh #") or ":" not in line:
                 continue
-            info = dict(l.split(":", 1) for l in self._virsh("dominfo", name).splitlines() if ":" in l)
-            state = info.get("State", "").strip()
-            vms.append(Vm(info["UUID"].strip(), name, _STATES.get(state, state), "libvirt", self.label))
+            k, v = line.split(":", 1)
+            k = k.strip()
+            if k == "Name" and "Name" in cur:
+                blocks.append(cur)
+                cur = {}
+            cur[k] = v.strip()
+        if "Name" in cur:
+            blocks.append(cur)
+        if len(blocks) != len(names):
+            raise VmError(f"virsh dominfo answered {len(blocks)} of {len(names)} domains")
+        vms = []
+        for name, info in zip(names, blocks):
+            if "UUID" not in info:
+                raise VmError(f"virsh dominfo did not return a UUID for {name!r}")
+            state = info.get("State", "")
+            vms.append(Vm(info["UUID"], name, _STATES.get(state, state), "libvirt", self.label))
         return vms
 
     def start(self, vm: Vm) -> None:

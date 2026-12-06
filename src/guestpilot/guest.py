@@ -249,7 +249,7 @@ def forget(vm_id: str) -> None:
 
 
 def _ps(vm: str, script: str, timeout: float = 30) -> str:
-    r = vms.execute(vm, ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], timeout)
+    r = vms.run_powershell(vm, script, timeout)
     if r.exit_code != 0:
         raise vms.VmError(f"guest powershell failed (exit {r.exit_code}): {(r.stderr or r.stdout).strip()}")
     return r.stdout.strip()
