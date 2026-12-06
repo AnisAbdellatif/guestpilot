@@ -126,6 +126,24 @@ def test_events_error_from_powershell_is_raised(guest_vm):
         asyncio.run(ops.vm_events("vm"))
 
 
+def test_guest_and_ops_ps_share_encoded_runner_and_keep_errors(guest_vm):
+    guest_vm["result"] = utm.ExecResult(0, " ok \n", "", False)
+    assert guest._ps("vm", "Write-Output 'ok'") == "ok"
+    assert decode(guest_vm["argv"][0]) == "[Console]::OutputEncoding = [Text.Encoding]::UTF8\nWrite-Output 'ok'"
+
+    guest_vm["result"] = utm.ExecResult(None, "", "still running", True)
+    with pytest.raises(utm.UtmError, match="timed out after 12s"):
+        asyncio.run(ops._ps("vm", "Start-Sleep 99", timeout=12))
+
+    guest_vm["result"] = utm.ExecResult(2, "", "x" * 600, False)
+    with pytest.raises(utm.UtmError) as guest_exc:
+        guest._ps("vm", "exit 2")
+    with pytest.raises(utm.UtmError) as ops_exc:
+        asyncio.run(ops._ps("vm", "exit 2"))
+    assert len(str(guest_exc.value).split(": ", 1)[1]) == 600
+    assert len(str(ops_exc.value).split(": ", 1)[1]) == 500
+
+
 def test_events_refuse_linux_guests(guest_vm):
     guest_vm["windows"] = False
     with pytest.raises(utm.UtmError, match="not Windows"):
