@@ -5,6 +5,7 @@
 #   scripts/deskbox-win.sh helper     install the guestpilot Windows helper (needs src/guestpilot/bin/guestpilot-agent-x64.exe, or a release)
 #   scripts/deskbox-win.sh tools [optimize.ps1|devtools.ps1]   optimize the guest (services, registry, Defender excludes) and install the dev toolchain + newest PowerShell
 #   scripts/deskbox-win.sh run <slug> <dir> -- <cmd...>   run a command in the synced tree ~/build/<slug>/<dir> on the host, inside the guest (used by remote-verify.sh windows)
+#   scripts/deskbox-win.sh clean [days]  remove C:\build subdirectories older than <days> days (default 14)
 #   scripts/deskbox-win.sh snapshot   save a "provisioned" restore point (disk clone); revert restores it
 #   scripts/deskbox-win.sh status     VM state, guest agent, setup log tail
 #   scripts/deskbox-win.sh destroy    remove the guest, its disk, the restore point and the unattend USB disk (keeps the cached virtio download)
@@ -147,79 +148,29 @@ asyncio.run(main())
 PY
 }
 
+remote_host() {
+  local host=${DESKBOX_WIN_HOST:-$(printf '%s' "$LIBVIRT_DEFAULT_URI" | sed -E 's#^[a-z+]*://([^/@]*@)?([^/]+)/.*#\2#')}
+  [ -n "$host" ] && [ "$host" != "$LIBVIRT_DEFAULT_URI" ] || { echo "$1: set LIBVIRT_DEFAULT_URI=qemu+ssh://<host>/system" >&2; exit 2; }
+  printf '%s\n' "$host"
+}
+
 # run <slug> <dir> -- <cmd...>: ships ~/build/<slug> (files listed in each subdir's .rv-files, as written by remote-verify.sh)
 # to C:\build\<slug> in the guest over HTTP from the host's libvirt bridge, then runs <cmd> in <dir> as the logged-in user.
 # Streams the output, exits with the command's exit code. One VM run at a time: holds ~/build/.vm.lock on the host.
 # Needs LIBVIRT_DEFAULT_URI=qemu+ssh://<host>/system and DESKBOX_WIN_HOST (ssh name, default: the URI's host), the helper installed.
 run() {
   cd "$HERE/.."
-  local host=${DESKBOX_WIN_HOST:-$(printf '%s' "$LIBVIRT_DEFAULT_URI" | sed -E 's#^[a-z+]*://([^/@]*@)?([^/]+)/.*#\2#')}
-  [ -n "$host" ] && [ "$host" != "$LIBVIRT_DEFAULT_URI" ] || { echo "run: set LIBVIRT_DEFAULT_URI=qemu+ssh://<host>/system" >&2; exit 2; }
-  GUESTPILOT_LIBVIRT=$LIBVIRT_DEFAULT_URI RV_HOST=$host RV_NAME=$NAME uv run python - "$@" <<'PY'
-import asyncio, os, subprocess, sys, time
-from pathlib import Path
-from guestpilot import ops, vms
+  local host
+  host=$(remote_host run)
+  GUESTPILOT_LIBVIRT=$LIBVIRT_DEFAULT_URI RV_HOST=$host RV_NAME=$NAME uv run python scripts/win_run.py "$@"
+}
 
-host, name = os.environ["RV_HOST"], os.environ["RV_NAME"]
-slug, rdir, *cmd = sys.argv[1:]
-if cmd[:1] == ["--"]:
-    cmd = cmd[1:]
-if not cmd:
-    sys.exit("run: no command")
-port = 8000 + os.getpid() % 1000
-ssh = lambda *a, **k: subprocess.Popen(["ssh", host, *a], **k)
-
-# One VM at a time: a remote shell holds flock while it waits on our stdin; closing the pipe (or dying) ends it (EOF),
-# which releases the lock. Signals do not reliably reach the remote (tailscale ssh), EOF does.
-lock = subprocess.Popen(["ssh", host, "exec 8>>~/build/.vm.lock; flock 8 && echo LOCKED; cat >/dev/null"],
-                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-srv = None
-try:
-    print(f"waiting for the VM lock on {host}...", file=sys.stderr, flush=True)
-    for line in lock.stdout:
-        if "LOCKED" in line:
-            break
-    else:
-        sys.exit("could not take ~/build/.vm.lock")
-
-    vm = vms.find(name).id
-    subprocess.run(["virsh", "start", name], capture_output=True)  # no-op error when already running
-
-    async def main():
-        global srv
-        r = await ops.vm_ready(vm, timeout=300)
-        if not r["ready"]:
-            sys.exit(f"VM not ready: {r.get('missing')}")
-        # Source tar from every synced dir under ~/build/<slug>, served on the libvirt bridge (the guest reaches it directly).
-        prep = (f"set -e; cd ~/build/{slug}; d=$(mktemp -d); "
-                "for m in */.rv-files; do p=${m%.rv-files}; sed \"s#^#$p#\" \"$m\"; done | tar -cf \"$d/src.tar\" -T -; "
-                "echo $d")
-        d = subprocess.run(["ssh", host, prep], capture_output=True, text=True, check=True).stdout.strip().splitlines()[-1]
-        srv = ssh(f"cd {d} && exec timeout 600 python3 -m http.server {port} --bind 192.168.122.1", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(2)
-        gdir = "C:\\ProgramData\\deskbox-win\\"
-        vms.transfer(vm, Path("scripts/windows/run.ps1"), gdir + "run.ps1", False)
-        argv = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", gdir + "run.ps1",
-                f"http://192.168.122.1:{port}/src.tar", f"C:\\build\\{slug}", rdir, *cmd]
-        job = await ops.vm_job_start(vm, argv)
-        off = 0
-        while True:
-            r = await ops.vm_job_log(vm, job["id"], offset=off, wait=30)
-            print(r["text"], end="", flush=True)
-            off = r["next_offset"]
-            if not r["running"]:
-                subprocess.run(["ssh", host, f"rm -rf {d}"])
-                return r.get("exit_code") or 0
-
-    code = asyncio.run(main())
-finally:
-    if srv:  # killing the local ssh does not reach the remote server; stop it by name (timeout 600 is the backstop)
-        srv.kill()
-        subprocess.run(["ssh", host, f"pkill -f 'http.server {port} '"])
-    lock.stdin.close()
-    lock.wait(timeout=30)
-sys.exit(code)
-PY
+# clean [days]: remove C:\build subdirectories older than <days> days (default 14) inside the guest under ~/build/.vm.lock.
+clean() {
+  cd "$HERE/.."
+  local host days=${1:-14}
+  host=$(remote_host clean)
+  GUESTPILOT_LIBVIRT=$LIBVIRT_DEFAULT_URI RV_HOST=$host RV_NAME=$NAME uv run python scripts/win_run.py clean "$days"
 }
 
 stop_vm() {
@@ -272,9 +223,10 @@ case "${1:-}" in
   helper) helper ;;
   tools) shift; tools "$@" ;;
   run) shift; run "$@" ;;
+  clean) shift; clean "$@" ;;
   snapshot) snapshot ;;
   revert) revert ;;
   status) status ;;
   destroy) destroy ;;
-  *) echo "usage: $0 create|helper|tools|snapshot|revert|status|destroy" >&2; exit 2 ;;
+  *) echo "usage: $0 create|helper|tools|run|clean|snapshot|revert|status|destroy" >&2; exit 2 ;;
 esac
