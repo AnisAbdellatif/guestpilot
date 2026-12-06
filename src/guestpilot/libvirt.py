@@ -39,6 +39,10 @@ def _reply(raw: str) -> object:
     return msg.get("return")
 
 
+def _dominfo(text: str) -> dict[str, str]:
+    return {k.strip(): v.strip() for k, v in (l.split(":", 1) for l in text.splitlines() if ":" in l)}
+
+
 class LibvirtBackend:
     qmp_needs_setup = False
 
@@ -76,32 +80,28 @@ class LibvirtBackend:
 
     def list_vms(self) -> list[Vm]:
         names = [n for n in self._virsh("list", "--all", "--name").splitlines() if n.strip()]
-        if not names:
-            return []
-        for name in names:
-            if any(c in ("'", '"') or ord(c) < 32 or ord(c) == 127 for c in name):
-                raise VmError(f"cannot query domain with unsupported character in name: {name!r}")
-        # single quotes: virsh's stdin parser (like _agent_line) handles spaces; quotes/control chars are refused above
-        cmds = "\n".join(f"dominfo '{n}'" for n in names) + "\n"
-        blocks: list[dict[str, str]] = []
-        cur: dict[str, str] = {}
-        # split on \n so echoed "virsh # \r<dominfo ...>" stays one prompt line instead of splitting at \r
-        for raw_line in self._virsh(input=cmds).split("\n"):
-            line = raw_line.rstrip("\r")
-            if line.startswith("virsh #") or ":" not in line:
-                continue
-            k, v = line.split(":", 1)
-            k = k.strip()
-            if k == "Name" and "Name" in cur:
-                blocks.append(cur)
-                cur = {}
-            cur[k] = v.strip()
-        if "Name" in cur:
-            blocks.append(cur)
-        if len(blocks) != len(names):
-            raise VmError(f"virsh dominfo answered {len(blocks)} of {len(names)} domains")
+        # Names with quotes or control characters cannot go through virsh's stdin parser: ask for those one by one (argv).
+        odd = {n for n in names if any(c in ("'", '"') or ord(c) < 32 or ord(c) == 127 for c in n)}
+        batch = [n for n in names if n not in odd]
+        infos: dict[str, dict[str, str]] = {n: _dominfo(self._virsh("dominfo", n)) for n in odd}
+        if batch:
+            blocks: list[dict[str, str]] = []
+            # split on \n so echoed "virsh # \r<dominfo ...>" stays one prompt line instead of splitting at \r
+            for raw_line in self._virsh(input="\n".join(f"dominfo '{n}'" for n in batch) + "\n").split("\n"):
+                line = raw_line.rstrip("\r")
+                if line.startswith("virsh #") or ":" not in line:
+                    continue
+                if line.split(":", 1)[0].strip() == "Name":
+                    blocks.append({})
+                if blocks:
+                    k, v = line.split(":", 1)
+                    blocks[-1][k.strip()] = v.strip()
+            if len(blocks) != len(batch):
+                raise VmError(f"virsh dominfo answered {len(blocks)} of {len(batch)} domains")
+            infos.update(zip(batch, blocks))
         vms = []
-        for name, info in zip(names, blocks):
+        for name in names:
+            info = infos[name]
             if "UUID" not in info:
                 raise VmError(f"virsh dominfo did not return a UUID for {name!r}")
             state = info.get("State", "")
