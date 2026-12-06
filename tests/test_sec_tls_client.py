@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from guestpilot import guest, macsign, transfer, utm, vms
+from helpers import assert_private
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CERT_PATH = FIXTURES / "helper-cert.pem"
@@ -119,7 +120,7 @@ def test_pin_missing_or_shared_rotates_once_and_pins_new_fp(monkeypatch, tmp_pat
     assert guest._connect("vm1") == ("10.0.0.5", "tok-new", new_fp)
     assert rotations == ["vm1"]
     pins_file = tmp_path / "helper-pins.json"
-    assert (pins_file.stat().st_mode & 0o777) == 0o600
+    assert_private(pins_file)
     assert json.loads(pins_file.read_text())["uuid-1"] == new_fp
     if "uuid-other" in initial_pins:
         assert json.loads(pins_file.read_text())["uuid-other"] == FIXTURE_FP
@@ -324,7 +325,7 @@ def test_macsign_creates_identity_0600_password_and_hardened_runtime_copy(monkey
     try:
         assert copy != src and copy.parent == state and copy.read_bytes() == b"macho-payload"
         pass_file = state / "sign.keychain-pass"
-        assert (pass_file.stat().st_mode & 0o777) == 0o600
+        assert_private(pass_file)
         assert len(pass_file.read_text()) == 64
 
         kc = str(state / "sign.keychain-db")

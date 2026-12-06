@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from guestpilot import guest, keys, qmp, transfer, utm
+from helpers import short_tmpdir, unix_sockets
 
 
 def test_combos_for_maps_case_symbols_and_whitespace():
@@ -61,7 +62,7 @@ def test_sock_path_is_stable_and_case_insensitive(monkeypatch):
 
 def fake_qmp(monkeypatch, replies, vm_id="vm"):
     """A one-connection unix-socket QMP server; returns the list of commands it received."""
-    d = tempfile.mkdtemp(dir="/tmp")
+    d = short_tmpdir()
     monkeypatch.setattr(qmp, "SOCK_DIR", Path(d))
     sock_file = qmp.sock_path(vm_id)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -87,6 +88,7 @@ def fake_qmp(monkeypatch, replies, vm_id="vm"):
     return seen
 
 
+@unix_sockets
 def test_run_sends_capabilities_first_and_skips_events(monkeypatch, utm_qmp):
     seen = fake_qmp(monkeypatch, [{"return": {}}, {"return": {"UUID": "vm"}}, {"return": {}}, {"return": {"ok": 1}}])
     qmp.send_keys("vm", ["ctrl-alt-delete", "ret"])
@@ -94,14 +96,16 @@ def test_run_sends_capabilities_first_and_skips_events(monkeypatch, utm_qmp):
     assert [k["data"] for k in seen[2]["arguments"]["keys"]] == ["ctrl", "alt", "delete"]
 
 
+@unix_sockets
 def test_run_raises_qmp_errors(monkeypatch, utm_qmp):
     fake_qmp(monkeypatch, [{"return": {}}, {"return": {"UUID": "vm"}}, {"error": {"class": "GenericError", "desc": "nope"}}])
     with pytest.raises(qmp.QmpError, match="nope"):
         qmp.execute("vm", "screendump", {})
 
 
+@unix_sockets
 def test_unreachable_qmp_says_how_to_fix(monkeypatch, utm_qmp):
-    d = tempfile.mkdtemp(dir="/tmp")
+    d = short_tmpdir()
     try:
         monkeypatch.setattr(qmp, "SOCK_DIR", Path(d))
         with pytest.raises(qmp.QmpError, match="vm_enable_qmp"):

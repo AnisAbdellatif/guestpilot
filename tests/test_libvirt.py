@@ -7,6 +7,7 @@ import pytest
 from guestpilot import libvirt, tunnel, vms
 from guestpilot.libvirt import LibvirtBackend
 from guestpilot.vms import Vm, VmError
+from helpers import assert_private
 
 VM = Vm("uuid-1", "web", "started", "libvirt", "ts-homeserver")
 
@@ -187,7 +188,7 @@ def test_pull_atomically_replaces_existing_file(tmp_path, data):
 
     def close(*args, input=None):
         temp, = (p for p in tmp_path.iterdir() if p != out)
-        assert temp.stat().st_mode & 0o777 == 0o600
+        assert_private(temp)
         assert out.read_bytes() == b"original"
         return agent({})
 

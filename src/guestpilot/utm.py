@@ -8,10 +8,10 @@ Arguments travel as argv, never interpolated into the script, so no quoting issu
 import contextlib
 import ipaddress
 import os
-import selectors
 import shlex
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -223,41 +223,47 @@ MAX_OUT = 1 << 20  # per stream: beyond this the guest's output is dropped and s
 
 
 def _capped(cmd: list[str], timeout: float, input: bytes | None = None) -> ExecResult:
+    """Runs cmd with each output stream capped at MAX_OUT and a total deadline. Pump threads, not selectors: Windows
+    selectors cannot wait on pipes."""
     stdin = subprocess.PIPE if input is not None else subprocess.DEVNULL
     p = subprocess.Popen(cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    bufs = {p.stdout.fileno(): bytearray(), p.stderr.fileno(): bytearray()}
-    deadline, full = time.monotonic() + timeout, False
-    with p, selectors.DefaultSelector() as sel:
+    bufs, full = (bytearray(), bytearray()), threading.Event()
+
+    def pump(stream, buf):
+        while chunk := os.read(stream.fileno(), 65536):
+            buf += chunk[: MAX_OUT - len(buf)]
+            if len(buf) >= MAX_OUT:
+                full.set()
+                return
+
+    readers = [threading.Thread(target=pump, args=(s, b), daemon=True) for s, b in ((p.stdout, bufs[0]), (p.stderr, bufs[1]))]
+    with p:
+        for t in readers:
+            t.start()
         if input is not None:
             assert p.stdin is not None
             try:
                 p.stdin.write(input)
-            except BrokenPipeError:
+            except (BrokenPipeError, OSError):  # the child exited without reading (EPIPE; Windows reports EINVAL)
                 pass
             finally:
-                with contextlib.suppress(BrokenPipeError):
+                with contextlib.suppress(BrokenPipeError, OSError):
                     p.stdin.close()
-        for fd in bufs:
-            sel.register(fd, selectors.EVENT_READ)
-        while sel.get_map() and not full:
-            left = deadline - time.monotonic()
-            if left <= 0:
+        deadline = time.monotonic() + timeout
+        while any(t.is_alive() for t in readers) and not full.is_set():
+            if time.monotonic() >= deadline:
                 p.kill()
                 p.wait()
                 return ExecResult(None, "", "still running after the timeout (the ssh session was dropped)", True)
-            for k, _ in sel.select(left):
-                chunk = os.read(k.fd, 65536)
-                if not chunk:
-                    sel.unregister(k.fd)
-                    continue
-                b = bufs[k.fd]
-                b += chunk[: MAX_OUT - len(b)]
-                full = full or len(b) >= MAX_OUT
-        if full:
+            for t in readers:
+                t.join(0.02)
+        if full.is_set():
             p.kill()
         code = p.wait()
-    out, err = (bytes(b).decode(errors="replace") for b in bufs.values())
-    if full:
+        for t in readers:
+            t.join(1)
+    out, err = (bytes(b).decode(errors="replace") for b in bufs)
+    if full.is_set():
         return ExecResult(None, out, err + "\n[output over 1 MiB per stream: truncated, ssh session dropped]", False)
     return ExecResult(code, out, err, False)
 

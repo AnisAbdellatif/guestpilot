@@ -15,7 +15,6 @@ transfer and runs as a LaunchAgent in the user's GUI session.
 """
 
 import contextlib
-import fcntl
 import hashlib
 import http.client
 import importlib.metadata
@@ -305,13 +304,29 @@ def _save_pins(pins: dict[str, str]) -> None:
         raise
 
 
+def _lock_file(f, block: bool = True) -> None:
+    """Exclusive lock held until f closes: flock on POSIX, one msvcrt byte on Windows. block=False raises
+    BlockingIOError when another holder has it. (Windows' blocking mode retries ~10 s, then raises OSError.)"""
+    try:
+        import fcntl
+    except ImportError:  # Windows
+        import msvcrt
+
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK if block else msvcrt.LK_NBLCK, 1)
+        except PermissionError as e:  # EACCES: held elsewhere
+            raise BlockingIOError(*e.args) from e
+    else:
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if block else fcntl.LOCK_NB))
+
+
 @contextlib.contextmanager
 def _pin_writer():
     with _pins_lock:
         # Lock a stable sibling: atomic replacement changes the JSON file's inode.
         fd = os.open(_pins_path().with_suffix(".lock"), os.O_CREAT | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            _lock_file(lock)
             yield
 
 

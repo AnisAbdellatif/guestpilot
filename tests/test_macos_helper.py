@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from guestpilot import guest, macsign, transfer, utm, vms
+from helpers import posix_only
 
 _FIXTURE_CERT = (Path(__file__).parent / "fixtures" / "helper-cert.pem").read_text()
 _FIXTURE_FP = hashlib.sha256(ssl.PEM_cert_to_DER_cert(_FIXTURE_CERT)).hexdigest()
@@ -63,6 +64,7 @@ def test_install_removes_the_old_agent_first_and_ignores_its_failure(mac, monkey
     assert legacy < next(i for i, x in enumerate(scripts) if "/dev/urandom" in x) and "pkill -x utm-helper" in scripts[legacy]
 
 
+@posix_only
 def test_upgrade_preserves_current_jobs_and_uninstall_removes_them(mac, monkeypatch, tmp_path):
     current, legacy = tmp_path / "guestpilot-jobs", tmp_path / "utm-mcp-jobs"
     for path in (current, legacy):

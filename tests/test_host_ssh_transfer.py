@@ -4,6 +4,9 @@ import sys
 import pytest
 
 from guestpilot import transfer, utm
+from helpers import posix_only
+
+pytestmark = posix_only
 
 VM = utm.Vm("uuid-mac", "mac", "started", "apple")
 

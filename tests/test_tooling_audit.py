@@ -8,6 +8,9 @@ import subprocess
 import sys
 
 import pytest
+from helpers import posix_only
+
+pytestmark = posix_only
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "deskbox-vm"

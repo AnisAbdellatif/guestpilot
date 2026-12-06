@@ -4,6 +4,17 @@ from guestpilot import guest, utm, vms
 
 
 @pytest.fixture(autouse=True)
+def fresh_helper_caches():
+    """Resolved connections and endpoints are cached per VM name: a stale port from an earlier test's server must not leak
+    (a dead localhost port is refused at once on POSIX but only after ~2 s on Windows)."""
+    guest._conn.clear()
+    guest._ep.clear()
+    yield
+    guest._conn.clear()
+    guest._ep.clear()
+
+
+@pytest.fixture(autouse=True)
 def not_mac(monkeypatch):
     """No test VM exists: say every guest is a QEMU one unless the test says otherwise."""
     monkeypatch.setattr(guest, "is_mac", lambda vm: False)

@@ -592,7 +592,7 @@ def test_reboot_bounds_readiness_even_if_it_ignores_budget(monkeypatch):
         await asyncio.Event().wait()
 
     monkeypatch.setattr(ops, "vm_ready", stuck)
-    r = asyncio.run(ops.vm_reboot("vm", 0.03))
+    r = asyncio.run(ops.vm_reboot("vm", 0.3))
     assert not r["ready"] and r["phase"] == "readiness"
     assert ("start", "uuid") in w.calls
 
