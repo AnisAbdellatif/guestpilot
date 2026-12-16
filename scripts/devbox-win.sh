@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Build the "deskbox win" VM on a libvirt host (run it ON the host, e.g. ts-homeserver): an unattended Windows 11
+# Build the "devbox win" VM on a libvirt host (run it ON the host, e.g. asus-tuf): an unattended Windows 11
 # (Tiny11) install with the QEMU guest agent, so guestpilot's libvirt backend and the Windows helper have a real guest.
-#   scripts/deskbox-win.sh create     boot the installer unattended, wait for the guest agent and the ready marker
-#   scripts/deskbox-win.sh helper     install the guestpilot Windows helper (needs src/guestpilot/bin/guestpilot-agent-x64.exe, or a release)
-#   scripts/deskbox-win.sh tools [optimize.ps1|devtools.ps1]   optimize the guest (services, registry, Defender excludes) and install the dev toolchain + newest PowerShell
-#   scripts/deskbox-win.sh run <slug> <dir> -- <cmd...>   run a command in the synced tree ~/build/<slug>/<dir> on the host, inside the guest (used by remote-verify.sh windows)
-#   scripts/deskbox-win.sh clean [days]  remove C:\build subdirectories older than <days> days (default 14)
-#   scripts/deskbox-win.sh snapshot   save a "provisioned" restore point (disk clone); revert restores it
-#   scripts/deskbox-win.sh status     VM state, guest agent, setup log tail
-#   scripts/deskbox-win.sh destroy    remove the guest, its disk, the restore point and the unattend USB disk (keeps the cached virtio download)
-# From another machine: LIBVIRT_DEFAULT_URI=qemu+ssh://ts-homeserver/system scripts/deskbox-win.sh helper|tools|snapshot|revert|status
-# Env: DESKBOX_WIN_ISO  Windows ISO volume name in pool boot-scratch (tiny11-20261127-001354-x64.iso)
-#      DESKBOX_WIN_NAME (deskbox-win), _RAM_MB (6144), _CPUS (4), _DISK_GB (80), _USER (dev)
+#   scripts/devbox-win.sh create     boot the installer unattended, wait for the guest agent and the ready marker
+#   scripts/devbox-win.sh helper     install the guestpilot Windows helper (needs src/guestpilot/bin/guestpilot-agent-x64.exe, or a release)
+#   scripts/devbox-win.sh tools [optimize.ps1|devtools.ps1]   optimize the guest (services, registry, Defender excludes) and install the dev toolchain + newest PowerShell
+#   scripts/devbox-win.sh run <slug> <dir> -- <cmd...>   run a command in the synced tree ~/build/<slug>/<dir> on the host, inside the guest (used by remote-verify.sh windows)
+#   scripts/devbox-win.sh clean [days]  remove C:\build subdirectories older than <days> days (default 14)
+#   scripts/devbox-win.sh snapshot   save a "provisioned" restore point (disk clone); revert restores it
+#   scripts/devbox-win.sh status     VM state, guest agent, setup log tail
+#   scripts/devbox-win.sh destroy    remove the guest, its disk, the restore point and the unattend USB disk (keeps the cached virtio download)
+# From another machine: LIBVIRT_DEFAULT_URI=qemu+ssh://asus-tuf/system scripts/devbox-win.sh helper|tools|snapshot|revert|status
+# Env: DEVBOX_WIN_ISO  Windows ISO volume name in pool boot-scratch (tiny11-20261127-001354-x64.iso)
+#      DEVBOX_WIN_NAME (devbox-win), _RAM_MB (6144), _CPUS (4), _DISK_GB (80), _USER (dev)
 # Needs virsh, virt-install, mkfs.vfat, uv, curl, python3, openssl, KVM, and your user in the libvirt group.
 set -euo pipefail
-NAME=${DESKBOX_WIN_NAME:-deskbox-win}
-RAM=${DESKBOX_WIN_RAM_MB:-6144}; CPUS=${DESKBOX_WIN_CPUS:-4}; DISK=${DESKBOX_WIN_DISK_GB:-80}
-WINUSER=${DESKBOX_WIN_USER:-dev}
-ISO_VOL=${DESKBOX_WIN_ISO:-tiny11-20261127-001354-x64.iso}
+NAME=${DEVBOX_WIN_NAME:-devbox-win}
+RAM=${DEVBOX_WIN_RAM_MB:-6144}; CPUS=${DEVBOX_WIN_CPUS:-4}; DISK=${DEVBOX_WIN_DISK_GB:-80}
+WINUSER=${DEVBOX_WIN_USER:-dev}
+ISO_VOL=${DEVBOX_WIN_ISO:-tiny11-20261127-001354-x64.iso}
 ISO_POOL=boot-scratch
 UNATTEND_VOL=$NAME-unattend.img
 TOOLS_URL=https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/virtio-win-guest-tools.exe
@@ -64,7 +64,7 @@ create() {
   PW=$(cat "$WORK/password")
   sed -e "s|@NAME@|$(echo "$NAME" | tr a-z A-Z)|" -e "s|@USER@|$WINUSER|" -e "s|@PASSWORD@|$PW|" "$HERE/windows/autounattend.xml" >"$WORK/unattend/autounattend.xml"
   cp "$HERE/windows/firstlogon.ps1" "$WORK/virtio-win-guest-tools.exe" "$WORK/unattend/"
-  : >"$WORK/unattend/deskbox-unattend.marker"
+  : >"$WORK/unattend/devbox-unattend.marker"
   # The Tiny11 ISO ships its own autounattend.xml and setup uses the first one it finds on a CD, so ours goes on a removable
   # USB FAT32 disk, which setup searches before any CD. pyfatfs fills the image without root/mount.
   truncate -s 96M "$WORK/unattend.img"; mkfs.vfat -F 32 -n UNATTEND "$WORK/unattend.img" >/dev/null
@@ -94,7 +94,7 @@ fs.close()' "$WORK/unattend.img" "$WORK"/unattend/* )
 
   echo "installing Windows unattended (about 15-30 min); VNC: $(virsh domdisplay "$NAME"), password in $WORK/password"
   for _ in $(seq 360); do  # up to 60 min
-    agent_up && [ "$(ga_exit /c 'if exist C:\ProgramData\deskbox-win\ready (exit 0) else (exit 1)' || echo 1)" = 0 ] && break
+    agent_up && [ "$(ga_exit /c 'if exist C:\ProgramData\devbox-win\ready (exit 0) else (exit 1)' || echo 1)" = 0 ] && break
     sleep 10
   done
   agent_up || { echo "guest agent never answered; check the console (virsh screenshot) and the setup log" >&2; exit 1; }
@@ -122,7 +122,7 @@ from pathlib import Path
 from guestpilot import ops, vms
 
 vm = vms.find(sys.argv[1]).id
-dst = "C:\\ProgramData\\deskbox-win\\"
+dst = "C:\\ProgramData\\devbox-win\\"
 
 async def run(script):
     vms.transfer(vm, Path("scripts/windows") / script, dst + script, False)
@@ -149,7 +149,7 @@ PY
 }
 
 remote_host() {
-  local host=${DESKBOX_WIN_HOST:-$(printf '%s' "$LIBVIRT_DEFAULT_URI" | sed -E 's#^[a-z+]*://([^/@]*@)?([^/]+)/.*#\2#')}
+  local host=${DEVBOX_WIN_HOST:-$(printf '%s' "$LIBVIRT_DEFAULT_URI" | sed -E 's#^[a-z+]*://([^/@]*@)?([^/]+)/.*#\2#')}
   [ -n "$host" ] && [ "$host" != "$LIBVIRT_DEFAULT_URI" ] || { echo "$1: set LIBVIRT_DEFAULT_URI=qemu+ssh://<host>/system" >&2; exit 2; }
   printf '%s\n' "$host"
 }
@@ -157,7 +157,7 @@ remote_host() {
 # run <slug> <dir> -- <cmd...>: ships ~/build/<slug> (files listed in each subdir's .rv-files, as written by remote-verify.sh)
 # to C:\build\<slug> in the guest over HTTP from the host's libvirt bridge, then runs <cmd> in <dir> as the logged-in user.
 # Streams the output, exits with the command's exit code. One VM run at a time: holds ~/build/.vm.lock on the host.
-# Needs LIBVIRT_DEFAULT_URI=qemu+ssh://<host>/system and DESKBOX_WIN_HOST (ssh name, default: the URI's host), the helper installed.
+# Needs LIBVIRT_DEFAULT_URI=qemu+ssh://<host>/system and DEVBOX_WIN_HOST (ssh name, default: the URI's host), the helper installed.
 run() {
   cd "$HERE/.."
   local host
@@ -215,7 +215,7 @@ print(guest.install_helper(vms.find(sys.argv[1]).id))' "$NAME"
 status() {
   virsh domstate "$NAME"
   if agent_up; then echo "guest agent: up"; else echo "guest agent: down"; fi
-  ga_exit /c 'if exist C:\ProgramData\deskbox-win\ready (exit 0) else (exit 1)' | sed 's/^0$/setup: ready/; s/^1$/setup: not finished/' || true
+  ga_exit /c 'if exist C:\ProgramData\devbox-win\ready (exit 0) else (exit 1)' | sed 's/^0$/setup: ready/; s/^1$/setup: not finished/' || true
 }
 
 case "${1:-}" in

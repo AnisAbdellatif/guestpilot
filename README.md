@@ -131,12 +131,12 @@ The QMP and QEMUHelper-container findings come from
 
 ## libvirt (local or remote)
 
-Verified live on a libvirt host (ts-homeserver, local `qemu:///system`) against a Debian 13 desktop guest: list/exec/snapshots,
-helper install, X11 windows, screenshots, `/paste`, jobs, AT-SPI (`vm_ui_tree`/`vm_ui_act`) and push/pull. The remote path (`GUESTPILOT_LIBVIRT=qemu+ssh://ts-homeserver/system`, `virsh` and the helper's `ssh -L` forward from the Mac) is verified
-the same way, helper install included. `scripts/deskbox-vm.sh create` (run on the libvirt host) builds that guest: the deskbox image's toolchain plus
+Verified live on a libvirt host (asus-tuf, local `qemu:///system`) against a Debian 13 desktop guest: list/exec/snapshots,
+helper install, X11 windows, screenshots, `/paste`, jobs, AT-SPI (`vm_ui_tree`/`vm_ui_act`) and push/pull. The remote path (`GUESTPILOT_LIBVIRT=qemu+ssh://asus-tuf/system`, `virsh` and the helper's `ssh -L` forward from the Mac) is verified
+the same way, helper install included. `scripts/devbox-linux.sh create` (run on the libvirt host) builds that guest: the deskbox image's toolchain plus
 a desktop and the guest agent, snapshotted as `provisioned`. Guests need the full Debian kernel, not the cloud one: it has no DRM, so there is no X.
 
-Provisioning reserves a new private `~/vm/$DESKBOX_VM_NAME` directory (default `deskbox-vm`),
+Provisioning reserves a new private `~/vm/$DEVBOX_LINUX_NAME` directory (default `devbox-linux`),
 with a fresh SSH key inside it; `~/.ssh/` is never read or removed. Names must start with an
 ASCII letter/digit and contain only letters, digits, `_` or `-`. Existing domains, either volume,
 or an existing work directory block creation; failed libvirt checks also block it. `destroy`
@@ -155,29 +155,29 @@ Set `GUESTPILOT_LIBVIRT` to one or more comma-separated libvirt URIs; their VMs 
 next to UTM's (UTM is only used on a Mac with UTM installed). `virsh` (and `ssh` for remote hosts) must be on `PATH`.
 
 ```sh
-GUESTPILOT_LIBVIRT=qemu+ssh://ts-homeserver/system
+GUESTPILOT_LIBVIRT=qemu+ssh://asus-tuf/system
 ```
 
 - The guest needs `qemu-guest-agent` and an `org.qemu.guest_agent.0` channel; exec, IPs, push and pull go through it.
 - QMP needs no setup (`vm_enable_qmp` says so): screenshots and input use libvirt's monitor passthrough.
   Screenshots need a display libvirt can capture (PPM from VNC/QEMU; PNG from SPICE is passed through).
-- A VM is `name` or UUID. If two backends have the same name, use `name@host` (`web@ts-homeserver`, `web@utm`;
+- A VM is `name` or UUID. If two backends have the same name, use `name@host` (`web@asus-tuf`, `web@utm`;
   a URI without a host is `local`).
 - `vm_push` / `vm_pull` move bytes through the agent: megabytes per second, so use scp for big files.
 - The guest helper is reached through an SSH forward (`ssh -L`) from this Mac to the guest's address as the
   libvirt host sees it; forwards live for the life of the server. `vm_helper_install` opens the Linux firewall
   to the libvirt host's own address toward the guest (`ip route get` over ssh), since forwarded connections come from there.
 
-### Windows guest (`scripts/deskbox-win.sh`)
+### Windows guest (`scripts/devbox-win.sh`)
 
 An unattended Tiny11/Windows 11 x64 guest on a libvirt host: put the ISO in the libvirt pool `boot-scratch`
-(`DESKBOX_WIN_ISO`), then run, on the host or from the Mac with `LIBVIRT_DEFAULT_URI=qemu+ssh://<host>/system`:
+(`DEVBOX_WIN_ISO`), then run, on the host or from the Mac with `LIBVIRT_DEFAULT_URI=qemu+ssh://<host>/system`:
 
 ```sh
-scripts/deskbox-win.sh create     # unattended install (answer file on a USB disk), QEMU guest agent, ~15 min
-scripts/deskbox-win.sh helper     # guestpilot helper (needs src/guestpilot/bin/guestpilot-agent-x64.exe: scripts/build_agent.sh)
-scripts/deskbox-win.sh tools      # optimize.ps1 (services, registry, telemetry) + devtools.ps1 (winget toolchain, newest PowerShell)
-scripts/deskbox-win.sh snapshot   # "provisioned" restore point (disk clone); `revert` restores it
+scripts/devbox-win.sh create     # unattended install (answer file on a USB disk), QEMU guest agent, ~15 min
+scripts/devbox-win.sh helper     # guestpilot helper (needs src/guestpilot/bin/guestpilot-agent-x64.exe: scripts/build_agent.sh)
+scripts/devbox-win.sh tools      # optimize.ps1 (services, registry, telemetry) + devtools.ps1 (winget toolchain, newest PowerShell)
+scripts/devbox-win.sh snapshot   # "provisioned" restore point (disk clone); `revert` restores it
 ```
 
 - Tiny11 ships its own `autounattend.xml`; ours goes on a USB disk because setup reads that before any CD.

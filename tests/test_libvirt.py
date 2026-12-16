@@ -9,14 +9,14 @@ from guestpilot.libvirt import LibvirtBackend
 from guestpilot.vms import Vm, VmError
 from helpers import assert_private
 
-VM = Vm("uuid-1", "web", "started", "libvirt", "ts-homeserver")
+VM = Vm("uuid-1", "web", "started", "libvirt", "asus-tuf")
 
 
 def b64(b: bytes) -> str:
     return base64.b64encode(b).decode()
 
 
-def backend(replies=(), uri="qemu+ssh://ts-homeserver/system"):
+def backend(replies=(), uri="qemu+ssh://asus-tuf/system"):
     """A backend whose virsh runner returns canned outputs (callables are called) and records calls."""
     b = LibvirtBackend(uri)
     b.calls = []
@@ -41,7 +41,7 @@ def test_list_vms_maps_states_and_labels_the_host():
     b = backend(["web\nold db\n\n", "Name: web\nUUID: u1\nState: running\nName: old db\nUUID: u2\nState: shut off\n"])
     got = b.list_vms()
     assert [(v.id, v.name, v.status, v.backend, v.host) for v in got] == [
-        ("u1", "web", "started", "libvirt", "ts-homeserver"), ("u2", "old db", "stopped", "libvirt", "ts-homeserver")]
+        ("u1", "web", "started", "libvirt", "asus-tuf"), ("u2", "old db", "stopped", "libvirt", "asus-tuf")]
     assert len(b.calls) == 2
 
 
@@ -68,9 +68,9 @@ def test_list_vms_batches_dominfo_across_domains():
     b = backend([names, dominfo])
     got = b.list_vms()
     assert [(v.id, v.name, v.status, v.backend, v.host) for v in got] == [
-        ("u1", "web", "started", "libvirt", "ts-homeserver"),
-        ("u2", "old db", "stopped", "libvirt", "ts-homeserver"),
-        ("u3", "win 11", "paused", "libvirt", "ts-homeserver"),
+        ("u1", "web", "started", "libvirt", "asus-tuf"),
+        ("u2", "old db", "stopped", "libvirt", "asus-tuf"),
+        ("u3", "win 11", "paused", "libvirt", "asus-tuf"),
     ]
     assert b.calls == [
         (("list", "--all", "--name"), None),
@@ -213,7 +213,7 @@ def test_pull_reads_until_eof(tmp_path):
 @pytest.mark.parametrize("status,command", [("paused", "resume"), ("stopped", "start"), ("started", "start")])
 def test_start_uses_uuid_and_resumes_paused_domains(status, command):
     b = backend([""])
-    b.start(Vm("uuid-1", "not the uuid", status, "libvirt", "ts-homeserver"))
+    b.start(Vm("uuid-1", "not the uuid", status, "libvirt", "asus-tuf"))
     assert b.calls == [((command, "uuid-1"), None)]
 
 
@@ -466,13 +466,13 @@ def test_peer_ip_remote_asks_the_host_for_its_route(monkeypatch):
         return "192.168.122.50 dev virbr0 src 192.168.122.1 uid 1000\n    cache\n"
 
     monkeypatch.setattr(libvirt.tunnel, "ssh_run", fake)
-    b = libvirt.LibvirtBackend("qemu+ssh://me@ts-homeserver:2222/system")
+    b = libvirt.LibvirtBackend("qemu+ssh://me@asus-tuf:2222/system")
     assert b.peer_ip(None, "192.168.122.50") == "192.168.122.1"
-    assert seen == [("me@ts-homeserver", 2222, ["ip", "-4", "route", "get", "192.168.122.50"])]
+    assert seen == [("me@asus-tuf", 2222, ["ip", "-4", "route", "get", "192.168.122.50"])]
 
 
 def test_batch_ignores_the_prompt_virsh_echoes_for_stdin_commands():
-    # real virsh echoes "virsh # <command>" before each reply even without a tty (seen on ts-homeserver)
+    # real virsh echoes "virsh # <command>" before each reply even without a tty (seen on asus-tuf)
     echoed = lambda *a, input=None: "".join(f"virsh # \r<{l}\n" + agent({"n": i}) for i, l in enumerate(input.splitlines())) + "virsh # \n"
     assert backend([echoed])._batch(["qemu-agent-command u '{}'"] * 3) == [{"n": 0}, {"n": 1}, {"n": 2}]
 

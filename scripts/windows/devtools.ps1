@@ -1,9 +1,9 @@
-# Installs the dev toolchain on the Windows deskbox (mirrors the Linux deskbox VM) with winget, as the logged-in admin:
-# run it elevated through guestpilot (scripts/deskbox-win.sh tools). Idempotent; keeps going when one package fails.
-# Log: C:\ProgramData\deskbox-win\devtools.log. Exit code 1 lists what failed.
+# Installs the dev toolchain on the Windows devbox (mirrors the Linux devbox VM) with winget, as the logged-in admin:
+# run it elevated through guestpilot (scripts/devbox-win.sh tools). Idempotent; keeps going when one package fails.
+# Log: C:\ProgramData\devbox-win\devtools.log. Exit code 1 lists what failed.
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
-$state = 'C:\ProgramData\deskbox-win'
+$state = 'C:\ProgramData\devbox-win'
 New-Item -ItemType Directory -Force $state | Out-Null
 Start-Transcript -Path "$state\devtools.log" -Append | Out-Null
 

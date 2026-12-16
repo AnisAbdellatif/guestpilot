@@ -1,9 +1,9 @@
 # Trims a Tiny11 guest for unattended dev/test use: power plan, telemetry, background services and tasks, file-system
-# overhead, Defender scan cost. Run elevated as the logged-in admin (scripts/deskbox-win.sh tools). Idempotent; every step
+# overhead, Defender scan cost. Run elevated as the logged-in admin (scripts/devbox-win.sh tools). Idempotent; every step
 # is best-effort. Deliberately keeps: Windows Installer, AppX/ClipSVC/InstallService (winget), BITS, UAC and Defender itself.
-# Log: C:\ProgramData\deskbox-win\optimize.log
+# Log: C:\ProgramData\devbox-win\optimize.log
 $ErrorActionPreference = 'Continue'
-$state = 'C:\ProgramData\deskbox-win'
+$state = 'C:\ProgramData\devbox-win'
 New-Item -ItemType Directory -Force $state | Out-Null
 Start-Transcript -Path "$state\optimize.log" -Append | Out-Null
 

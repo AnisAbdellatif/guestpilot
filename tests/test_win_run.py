@@ -129,7 +129,7 @@ def test_clean_uses_lock_and_path_guard(monkeypatch):
         return {"running": False, "text": "", "next_offset": 0, "exit_code": 0}
 
     monkeypatch.setenv("RV_HOST", "testhost")
-    monkeypatch.setenv("RV_NAME", "deskbox-win")
+    monkeypatch.setenv("RV_NAME", "devbox-win")
     monkeypatch.setattr(win_run, "vm_lock", fake_lock)
     monkeypatch.setattr(win_run.vms, "find", lambda name: type("V", (), {"id": "vm-id"})())
     monkeypatch.setattr(win_run.subprocess, "run", lambda *a, **k: None)
