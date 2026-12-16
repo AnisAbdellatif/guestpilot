@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Build the "deskbox VM" on a libvirt host (run it ON the host, e.g. ts-homeserver): a Debian 13 desktop guest
+# Build the "devbox linux" VM on a libvirt host (run it ON the host, e.g. asus-tuf): a Debian 13 desktop guest
 # with the deskbox image's toolchain, so guestpilot's libvirt backend and the Linux helper have a real guest.
-#   scripts/deskbox-vm.sh create     download the image, boot the guest, provision it, snapshot "provisioned"
-#   scripts/deskbox-vm.sh destroy    remove the guest and its disks
-# Env: DESKBOX_VM_NAME (deskbox-vm), DESKBOX_VM_RAM_MB (6144), DESKBOX_VM_CPUS (4), DESKBOX_VM_DISK_GB (60),
+#   scripts/devbox-linux.sh create     download the image, boot the guest, provision it, snapshot "provisioned"
+#   scripts/devbox-linux.sh destroy    remove the guest and its disks
+# Env: DEVBOX_LINUX_NAME (devbox-linux), DEVBOX_LINUX_RAM_MB (6144), DEVBOX_LINUX_CPUS (4), DEVBOX_LINUX_DISK_GB (60),
 #      DESKBOX_IMAGE (deskbox:latest, the toolchain source). Needs docker, virsh, virt-install, curl and KVM.
 set -euo pipefail
-NAME=${DESKBOX_VM_NAME-deskbox-vm}
+NAME=${DEVBOX_LINUX_NAME-devbox-linux}
 # Validate before touching paths or libvirt, including an explicitly empty name.
-[[ "$NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || { printf 'invalid DESKBOX_VM_NAME\n' >&2; exit 1; }
-RAM=${DESKBOX_VM_RAM_MB:-6144}; CPUS=${DESKBOX_VM_CPUS:-4}; DISK=${DESKBOX_VM_DISK_GB:-60}
+[[ "$NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || { printf 'invalid DEVBOX_LINUX_NAME\n' >&2; exit 1; }
+RAM=${DEVBOX_LINUX_RAM_MB:-6144}; CPUS=${DEVBOX_LINUX_CPUS:-4}; DISK=${DEVBOX_LINUX_DISK_GB:-60}
 IMAGE=${DESKBOX_IMAGE:-deskbox:latest}
 URL=https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
 WORK=$HOME/vm/$NAME

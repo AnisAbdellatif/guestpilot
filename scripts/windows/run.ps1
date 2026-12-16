@@ -1,4 +1,4 @@
-# Used by `deskbox-win.sh run`: fetch the synced source tar, unpack it, run the command in it.
+# Used by `devbox-win.sh run`: fetch the synced source tar, unpack it, run the command in it.
 #   run.ps1 <tar-url> <dest-dir> <workdir-relative-to-dest> <cmd> [args...]
 $ErrorActionPreference = 'Stop'
 $url, $dest, $wd, $cmd = $args[0], $args[1], $args[2], $args[3]

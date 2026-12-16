@@ -106,7 +106,7 @@ async def _run_in_vm(host: str, name: str, slug: str, rdir: str, cmd: list[str])
             err = srv.stderr.read().strip()
             sys.exit(f"could not start source server: {err or 'unknown error'}")
 
-        gdir = "C:\\ProgramData\\deskbox-win\\"
+        gdir = "C:\\ProgramData\\devbox-win\\"
         vms.transfer(vm, scripts_dir / "windows" / "run.ps1", gdir + "run.ps1", False)
         argv = [
             "powershell.exe",

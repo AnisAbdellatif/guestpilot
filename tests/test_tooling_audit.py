@@ -13,7 +13,7 @@ from helpers import posix_only
 pytestmark = posix_only
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "deskbox-vm"
+NAME = "devbox-linux"
 UUID = "11111111-2222-4333-8444-555555555555"
 NAMES = (
     "guestpilot-agent-arm64.exe", "guestpilot-agent-x64.exe",
@@ -122,7 +122,7 @@ class Harness:
         return [c for c in self.calls() if c[:2] in (["virsh", "destroy"], ["virsh", "undefine"], ["virsh", "vol-delete"])]
 
     def run(self, action, **env):
-        return subprocess.run(["bash", str(ROOT / "scripts/deskbox-vm.sh"), action], env={**self.env, **env}, text=True, capture_output=True)
+        return subprocess.run(["bash", str(ROOT / "scripts/devbox-linux.sh"), action], env={**self.env, **env}, text=True, capture_output=True)
 
     def owned(self, domain=True):
         self.work.mkdir(parents=True, mode=0o700)
@@ -145,7 +145,7 @@ class Harness:
 @pytest.mark.parametrize("name", ["", ".", "..", "../other", "a/b", "/tmp/a", "-x", ".hidden", "bad name", "a.b"])
 @pytest.mark.parametrize("action", ["create", "destroy"])
 def test_invalid_names_touch_nothing(fake, name, action):
-    assert fake.run(action, DESKBOX_VM_NAME=name).returncode != 0
+    assert fake.run(action, DEVBOX_LINUX_NAME=name).returncode != 0
     assert fake.calls() == []
     assert list(fake.home.iterdir()) == []
 
@@ -286,7 +286,7 @@ def test_build_target_families_use_only_expected_targets(fake, family, targets):
 
 
 def test_shell_syntax_and_workflow_contract():
-    for shell, file in (("bash", "deskbox-vm.sh"), ("sh", "build_agent.sh")):
+    for shell, file in (("bash", "devbox-linux.sh"), ("sh", "build_agent.sh")):
         subprocess.run([shell, "-n", str(ROOT / "scripts" / file)], check=True)
     workflow = (ROOT / ".github/workflows/release.yml").read_text()
     assert workflow.count("contents: write") == 1

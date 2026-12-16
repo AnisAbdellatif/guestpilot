@@ -1,9 +1,9 @@
-# Runs once as the auto-logged-in admin, from the UNATTEND CD (see scripts/deskbox-win.sh).
+# Runs once as the auto-logged-in admin, from the UNATTEND CD (see scripts/devbox-win.sh).
 # Installs the virtio drivers + QEMU guest agent (so the host's vm_exec works), makes the desktop stay unlocked and awake,
-# then writes the ready marker the host polls for. Log: C:\ProgramData\deskbox-win\setup.log
+# then writes the ready marker the host polls for. Log: C:\ProgramData\devbox-win\setup.log
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$state = 'C:\ProgramData\deskbox-win'
+$state = 'C:\ProgramData\devbox-win'
 New-Item -ItemType Directory -Force $state | Out-Null
 Start-Transcript -Path "$state\setup.log" -Append | Out-Null
 
@@ -51,4 +51,4 @@ foreach ($c in 'winget', 'choco', 'scoop', 'curl.exe', 'pwsh') {
 # 4. done; reboot once so the drivers and policies apply cleanly (auto-logon brings the desktop back)
 Set-Content "$state\ready" (Get-Date -Format o)
 Stop-Transcript | Out-Null
-shutdown /r /t 10 /c "deskbox-win setup finished"
+shutdown /r /t 10 /c "devbox-win setup finished"
