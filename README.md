@@ -163,6 +163,9 @@ GUESTPILOT_LIBVIRT=qemu+ssh://asus-tuf/system
   Screenshots need a display libvirt can capture (PPM from VNC/QEMU; PNG from SPICE is passed through).
 - A VM is `name` or UUID. If two backends have the same name, use `name@host` (`web@asus-tuf`, `web@utm`;
   a URI without a host is `local`).
+- `vm_list` never opens UTM: while UTM is closed, a row without id and name says its VMs are not listed. A bare name is
+  looked up on the libvirt hosts first and opens UTM only if none has it (so a clash with a UTM VM goes unnoticed while
+  UTM is closed); `name@utm` always uses UTM.
 - `vm_push` / `vm_pull` move bytes through the agent: megabytes per second, so use scp for big files.
 - The guest helper is reached through an SSH forward (`ssh -L`) from this Mac to the guest's address as the
   libvirt host sees it; forwards live for the life of the server. `vm_helper_install` opens the Linux firewall

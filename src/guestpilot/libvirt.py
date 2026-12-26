@@ -78,6 +78,9 @@ class LibvirtBackend:
             raise VmError(f"the guest agent answered {len(out)} of {len(lines)} commands")
         return [_reply(x) for x in out]
 
+    def closed(self) -> bool:
+        return False
+
     def list_vms(self) -> list[Vm]:
         names = [n for n in self._virsh("list", "--all", "--name").splitlines() if n.strip()]
         # Names with quotes or control characters cannot go through virsh's stdin parser: ask for those one by one (argv).

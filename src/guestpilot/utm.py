@@ -52,6 +52,8 @@ on run argv
 end run
 """
 
+_RUNNING = 'application id "com.utmapp.UTM" is running'  # by id, outside a tell block: does not open UTM
+
 _START = _FIND + """
 on run argv
   tell application "UTM" to start (my findVM(item 1 of argv))
@@ -396,6 +398,12 @@ def set_qmp_arg(vm: str, arg: str) -> str:
 class UtmBackend:
     label = "utm"
     qmp_needs_setup = True
+
+    def closed(self) -> bool:
+        try:
+            return osa(_RUNNING, timeout=10) != "true"
+        except UtmError:
+            return True  # unknown: do not risk opening it unasked
 
     def list_vms(self) -> list[Vm]:
         return list_vms()
