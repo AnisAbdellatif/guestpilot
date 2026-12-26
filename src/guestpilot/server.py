@@ -53,7 +53,8 @@ def _size(vm_id: str) -> tuple[int, int]:
 
 @mcp.tool()
 async def vm_list() -> list[dict]:
-    """All VMs (UTM and libvirt) with id, name, status (stopped/started/paused/...), backend (qemu/apple/libvirt) and host (utm, or the libvirt host)."""
+    """All VMs (UTM and libvirt) with id, name, status (stopped/started/paused/...), backend (qemu/apple/libvirt) and host (utm, or the libvirt host).
+    Does not open UTM: while it is closed, one row without id and name says its VMs are not listed."""
     return [vars(v) for v in await _run(vms.list_vms)]
 
 

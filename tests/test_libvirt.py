@@ -340,11 +340,16 @@ def test_virsh_failure_carries_stderr(monkeypatch):
 
 class Fake:
     qmp_needs_setup = False
+    is_closed = False
+
+    def closed(self):
+        return self.is_closed
 
     def __init__(self, label, *names):
         self.label, self.vms = label, [Vm(f"{label}-{n}", n, "started", "x", label) for n in names]
 
     def list_vms(self):
+        self.is_closed = False  # like UTM: asking opens the app
         if isinstance(self.vms, Exception):
             raise self.vms
         return self.vms
@@ -383,6 +388,43 @@ def test_find_survives_one_backend_being_down(two):
     assert vms.find("win").host == "utm"
     with pytest.raises(VmError, match="srv: ssh: no route"):
         vms.find("web")
+
+
+def test_list_leaves_a_closed_app_closed_and_says_so(two):
+    two[0].is_closed = True
+    note, *rest = vms.list_vms()
+    assert two[0].is_closed and [v.name for v in rest] == ["web", "dup"]
+    assert (note.id, note.name, note.host) == ("", "", "utm") and "closed" in note.status
+
+
+def test_list_includes_an_open_app(two):
+    assert [v.name for v in vms.list_vms()] == ["win", "dup", "web", "dup"]
+
+
+@pytest.mark.parametrize("ref", ["web", "srv-web", "dup", "web@srv"])
+def test_find_leaves_a_closed_app_closed_when_another_host_has_the_vm(two, ref):
+    two[0].is_closed = True
+    assert vms.find(ref).host == "srv" and two[0].is_closed
+
+
+@pytest.mark.parametrize("ref", ["win", "utm-win", "dup@utm"])
+def test_find_opens_a_closed_app_when_the_vm_can_only_be_there(two, ref):
+    two[0].is_closed = True
+    assert vms.find(ref).host == "utm" and not two[0].is_closed
+
+
+@pytest.mark.parametrize("reply,closed", [("true", False), ("false", True), (VmError("osascript timed out"), True)])
+def test_utm_closed_asks_without_a_tell_block(monkeypatch, reply, closed):
+    from guestpilot import utm
+
+    def osa(script, *args, **kw):
+        assert "tell" not in script  # a tell block would open UTM
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(utm, "osa", osa)
+    assert utm.UtmBackend().closed() is closed
 
 
 def test_module_functions_dispatch_to_the_owning_backend(two):
@@ -505,6 +547,7 @@ def test_unique_backend_labels_preserve_qualified_names(monkeypatch):
     monkeypatch.setenv("GUESTPILOT_LIBVIRT", "qemu:///system,qemu+ssh://me@box:2222/system")
     from guestpilot import utm
 
+    monkeypatch.setattr(utm.UtmBackend, "closed", lambda b: False)
     monkeypatch.setattr(utm.UtmBackend, "list_vms", lambda b: [Vm("utm-id", "web", "started", "utm", b.label)])
     monkeypatch.setattr(LibvirtBackend, "list_vms", lambda b: [Vm(b.label + "-id", "web", "started", "libvirt", b.label)])
     pool = vms.backends()

@@ -45,6 +45,7 @@ class Backend(Protocol):
     label: str
     qmp_needs_setup: bool
 
+    def closed(self) -> bool: ...  # True: list_vms would open the hypervisor's app
     def list_vms(self) -> list[Vm]: ...
     def start(self, vm: Vm) -> None: ...
     def stop(self, vm: Vm, method: str) -> None: ...
@@ -102,7 +103,14 @@ def check_stop(method: str) -> None:
 
 
 def list_vms() -> list[Vm]:
-    return [v for b in backends() for v in b.list_vms()]
+    """Every VM. A closed app stays closed: one row without id or name says its VMs are missing."""
+    found: list[Vm] = []
+    for b in backends():
+        if b.closed():
+            found.append(Vm("", "", f"VMs not listed: app is closed (vm_start <name>@{b.label} opens it)", b.label, b.label))
+        else:
+            found += b.list_vms()
+    return found
 
 
 def find(ref: str) -> Vm:
@@ -115,7 +123,9 @@ def find(ref: str) -> Vm:
             pool, ref = only, name
     hits: list[Vm] = []
     problems: list[str] = []
-    for b in pool:
+    for closed, b in sorted(((b.closed(), b) for b in pool), key=lambda p: p[0]):  # closed last: searching one opens its app
+        if hits and closed:
+            break
         try:
             hits += [v for v in b.list_vms() if ref in (v.name, v.id)]
         except VmError as e:  # one unreachable host must not hide the VMs of the others
